@@ -16,7 +16,7 @@ use fb_core::manifest::Manifest;
 use fb_core::proto::{self, ToCapsule, ToDaemon};
 use fb_core::ring::{Consumer, Producer, Ring};
 use fb_core::shm::Arena;
-use fb_gpu::{Gpu, GpuBuffer, GpuQueue, InFlight, Window};
+use fb_gpu::{Gpu, GpuBuffer, GpuQueue, InFlight, RenderTarget, Window};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -75,12 +75,21 @@ impl Default for Config {
 pub struct Report {
     pub name: String,
     pub pid: i32,
+    /// PID of the broker process whose GPU address space served this capsule. Capsules with
+    /// different `broker_pid` are in different GPU VA spaces (separate trust domains).
+    pub broker_pid: i32,
     pub exit: Option<i32>,
     pub signal: Option<i32>,
     pub killed_for: Option<String>,
     pub jobs: u64,
     pub rejected: u64,
     pub gpu_ms: f64,
+    /// Live GPU utilization over the last window (percent of the whole device).
+    pub gpu_pct: f64,
+    /// The capsule's GPU time cap, as a percent of the device (100 = uncapped).
+    pub gpu_cap_pct: f64,
+    /// GPU memory this capsule may use (its arena) in MiB — a hard per-capsule cap.
+    pub gpu_mem_mb: f64,
     pub throttled_ms: f64,
     pub peak_footprint_mb: f64,
     pub cpu_ms: f64,
@@ -103,6 +112,8 @@ pub struct Slot {
     pub peak_footprint: AtomicU64,
     pub cpu_ns: AtomicU64,
     pub hello_ns: AtomicU64,
+    /// Live GPU utilization in per-mille of the device (0..1000), last window.
+    pub util_pm: AtomicU64,
     pub killed_for: Mutex<Option<String>>,
     pub exit: Mutex<Option<std::process::ExitStatus>>,
     pub started: std::time::Instant,
@@ -122,12 +133,16 @@ impl Slot {
         Report {
             name: self.name.clone(),
             pid: self.pid.load(Ordering::Relaxed),
+            broker_pid: std::process::id() as i32,
             exit: st.and_then(|s| s.code()),
             signal: st.and_then(|s| s.signal()),
             killed_for: self.killed_for.lock().unwrap().clone(),
             jobs: self.jobs.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             gpu_ms: self.gpu_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            gpu_pct: self.util_pm.load(Ordering::Relaxed) as f64 / 10.0,
+            gpu_cap_pct: self.manifest.gpu.budget_ms_per_sec() as f64 / 10.0,
+            gpu_mem_mb: self.manifest.gpu.arena_mb as f64,
             throttled_ms: self.throttled.load(Ordering::Relaxed) as f64 / 1e6,
             peak_footprint_mb: self.peak_footprint.load(Ordering::Relaxed) as f64 / 1048576.0,
             cpu_ms: self.cpu_ns.load(Ordering::Relaxed) as f64 / 1e6,
@@ -165,6 +180,14 @@ struct Lane {
     last_submit_ns: u64,
     last_refill: u64,
     priority: i32,
+    /// Max command buffers this capsule may have on the GPU at once (occupancy cap).
+    max_inflight: usize,
+    /// Rolling GPU-utilization window: busy ns accumulated since `util_win_start`.
+    util_win_start: u64,
+    util_busy_ns: u64,
+    /// Cached render targets for the graphics plane, keyed by framebuffer offset, so a
+    /// multi-buffered (pipelined) game reuses a texture per buffer instead of rebuilding it.
+    rt: std::collections::HashMap<u64, RenderTarget>,
     slot: Arc<Slot>,
 }
 
@@ -302,6 +325,7 @@ impl Daemon {
             peak_footprint: AtomicU64::new(0),
             cpu_ns: AtomicU64::new(0),
             hello_ns: AtomicU64::new(0),
+            util_pm: AtomicU64::new(0),
             killed_for: Mutex::new(None),
             exit: Mutex::new(None),
             started: std::time::Instant::now(),
@@ -329,7 +353,7 @@ impl Daemon {
         drop(theirs);
         let pid = child.id() as i32;
         slot.pid.store(pid, Ordering::Release);
-        self.log(&m.name, &format!("started pid={pid} qos={:?} arena={}MiB prio={}", fb_capsule::qos_for(m.cpu.class), layout.arena_len >> 20, m.gpu.priority));
+        self.log(&m.name, &format!("started pid={pid} qos={:?} arena={}MiB prio={} gpu_cap={}% max_inflight={}", fb_capsule::qos_for(m.cpu.class), layout.arena_len >> 20, m.gpu.priority, m.gpu.budget_ms_per_sec() / 10, m.gpu.max_inflight));
 
         // ---- threads: log pumps, reaper, control
         let mut th = Vec::new();
@@ -404,14 +428,19 @@ impl Daemon {
             inflight: VecDeque::new(),
             backlog: VecDeque::new(),
             // 100 ms burst window: a capsule can never run more than budget/10 ahead.
-            tokens_ns: (m.gpu.gpu_ms_per_sec * 100_000) as i64,
-            budget_ns_per_s: (m.gpu.gpu_ms_per_sec * 1_000_000) as i64,
-            burst_ns: (m.gpu.gpu_ms_per_sec * 100_000) as i64,
+            // `max_percent` (if set) wins over `gpu_ms_per_sec`.
+            tokens_ns: (m.gpu.budget_ms_per_sec() * 100_000) as i64,
+            budget_ns_per_s: (m.gpu.budget_ms_per_sec() * 1_000_000) as i64,
+            burst_ns: (m.gpu.budget_ms_per_sec() * 100_000) as i64,
             throttled_since: None,
             deferred: VecDeque::new(),
             ns_per_item: std::collections::HashMap::new(),
             last_submit_ns: 0,
             last_refill: fb_core::time::now_ns(),
+            max_inflight: m.gpu.max_inflight as usize,
+            util_win_start: fb_core::time::now_ns(),
+            util_busy_ns: 0,
+            rt: std::collections::HashMap::new(),
             priority: m.gpu.priority,
         };
         self.slots.lock().unwrap().push(slot.clone());
@@ -603,11 +632,20 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
 
         // 1) retire completed command buffers
         for l in lanes.iter_mut() {
+            // Publish a live GPU-utilization figure per capsule (~250 ms window) so a
+            // container's actual share of the device is observable in `ctl ps`.
+            let win = now.saturating_sub(l.util_win_start);
+            if win >= 250_000_000 {
+                l.slot.util_pm.store((l.util_busy_ns as u128 * 1000 / win as u128) as u64, Ordering::Relaxed);
+                l.util_busy_ns = 0;
+                l.util_win_start = now;
+            }
             while l.inflight.front().is_some_and(|p| p.cb.is_done()) {
                 let p = l.inflight.pop_front().unwrap();
                 let done = p.cb.wait(); // already complete: returns immediately
                 let t_done = fb_core::time::now_ns();
                 l.tokens_ns -= done.gpu_ns as i64;
+                l.util_busy_ns += done.gpu_ns;
                 l.slot.gpu_ns.fetch_add(done.gpu_ns, Ordering::Relaxed);
                 let status = if done.ok { Status::Ok } else { Status::GpuError } as u32;
                 if let [(_, k, _, items)] = p.jobs[..] {
@@ -684,12 +722,12 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             }
             // A higher-priority capsule is active: this lane yields. One slice in flight.
             let yielding = cfg.slice_us > 0 && hot_prio > l.priority;
-            let depth = if yielding { 1 } else { 8 };
+            let depth = if yielding { 1 } else { l.max_inflight };
             if l.inflight.len() >= depth {
                 continue;
             }
             let mut batch = match gpu.batch_on(&l.queue) {
-                Ok(b) => b,
+                Ok(b) => Some(b),
                 Err(_) => continue,
             };
             let mut jobs = Vec::new();
@@ -723,7 +761,24 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
                 } else {
                     break;
                 };
-                match batch.encode(&l.buf, l.window, &j) {
+                // Graphics plane: a hardware-rasterized frame is not a compute job. Flush any
+                // compute work already batched, draw the frame on its own command buffer, and
+                // end this lane's tick.
+                if j.kernel == abi::kernel::DRAW_TRIANGLES {
+                    if let Some(b) = batch.take() {
+                        if !jobs.is_empty() {
+                            l.inflight.push_back(Pending {
+                                cb: b.commit(),
+                                jobs: std::mem::take(&mut jobs),
+                                t_seen,
+                            });
+                        }
+                        // otherwise `b` drops here; its empty encoder is ended by Drop.
+                    }
+                    render_frame(gpu.as_ref(), l, &j, t_seen);
+                    break;
+                }
+                match batch.as_mut().unwrap().encode(&l.buf, l.window, &j) {
                     Ok(()) => jobs.push((j.seq, j.kernel, emit, items)),
                     Err(st) => {
                         // A rejected chunk fails the whole job; drop its remaining chunks.
@@ -756,8 +811,10 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
                     chain_wait_ns += fb_core::time::now_ns() - t0;
                 }
             }
-            if !jobs.is_empty() {
-                l.inflight.push_back(Pending { cb: batch.commit(), jobs, t_seen });
+            if let Some(b) = batch {
+                if !jobs.is_empty() {
+                    l.inflight.push_back(Pending { cb: b.commit(), jobs, t_seen });
+                }
             }
             flush_completions(l);
             progress = true;
@@ -811,6 +868,57 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
 fn rx_is_empty(_rx: &mpsc::Receiver<Lane>) -> bool {
     // New lanes always ring the bell after sending, so no lost wakeup here.
     true
+}
+
+/// Validate and submit one hardware-rasterized frame (kernel `DRAW_TRIANGLES`). The
+/// framebuffer and vertex buffer both live in the capsule's arena, so every reference is
+/// bounds-checked against the lane's data window before the GPU touches it.
+fn render_frame(gpu: &Gpu, l: &mut Lane, j: &Job, t_seen: u64) {
+    fn reject(l: &mut Lane, j: &Job, t_seen: u64, st: Status) {
+        l.slot.rejected.fetch_add(1, Ordering::Relaxed);
+        l.backlog.push_back(Completion {
+            seq: j.seq,
+            status: st as u32,
+            kernel: j.kernel,
+            t_seen_ns: t_seen,
+            t_done_ns: fb_core::time::now_ns(),
+            ..Default::default()
+        });
+    }
+    let (w, h, vcount) = (j.params[0] as usize, j.params[1] as usize, j.params[2] as usize);
+    if j.n_args < 2 || w == 0 || h == 0 || w > 16384 || h > 16384 || vcount > (1 << 22) {
+        return reject(l, j, t_seen, Status::BadArgs);
+    }
+    let win = l.window;
+    let (a0, a1) = (j.args[0], j.args[1]);
+    let stride = gpu.fb_stride_bytes(w) as u64;
+    let fb_bytes = h as u64 * stride;
+    let v_bytes = vcount as u64 * fb_gpu::VERTEX_BYTES as u64;
+    let in_win = |off: u64, bytes: u64| -> bool {
+        off.checked_add(bytes).is_some_and(|end| off >= win.off && end <= win.off + win.len)
+    };
+    // The framebuffer offset must satisfy Metal's linear-texture alignment (>= 256, which
+    // the arena bump allocator already guarantees for 256-aligned allocations).
+    if a0.off % 256 != 0 || !in_win(a0.off, fb_bytes) || a1.off % 16 != 0 || !in_win(a1.off, v_bytes) {
+        return reject(l, j, t_seen, Status::OutOfBounds);
+    }
+    let stale = !matches!(l.rt.get(&a0.off), Some(rt) if rt.w == w as u32 && rt.h == h as u32);
+    if stale {
+        if l.rt.len() >= 64 {
+            l.rt.clear(); // defensive: a capsule shouldn't use this many framebuffers
+        }
+        match gpu.make_target(&l.buf, a0.off as usize, w, h) {
+            Ok(t) => {
+                l.rt.insert(a0.off, t);
+            }
+            Err(_) => return reject(l, j, t_seen, Status::GpuError),
+        }
+    }
+    let target = l.rt.get(&a0.off).unwrap();
+    match gpu.render(&l.queue, target, &l.buf, a1.off as usize, vcount) {
+        Ok(cb) => l.inflight.push_back(Pending { cb, jobs: vec![(j.seq, j.kernel, true, 0)], t_seen }),
+        Err(_) => reject(l, j, t_seen, Status::GpuError),
+    }
 }
 
 fn flush_completions(l: &mut Lane) {

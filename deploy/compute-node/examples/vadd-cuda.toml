@@ -1,0 +1,5 @@
+# Vector add on a real NVIDIA GPU (Intel Mac mini + NVIDIA eGPU only).
+kernel  = "vadd"
+backend = "cuda"
+n       = 8000000
+verify  = true

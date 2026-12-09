@@ -14,11 +14,12 @@ provide natively, and puts one trusted process, `frostd`, in charge of the GPU.
 | Concern            | Docker on macOS               | Frost Bridge capsule                                       |
 |--------------------|-------------------------------|------------------------------------------------------------|
 | GPU                | none (VM)                     | Metal, brokered by `frostd`, zero-copy unified memory       |
+| GPU isolation      | n/a                           | per trust domain: a separate broker process = a separate GPU address space |
 | Filesystem/network | Linux namespaces in a VM      | Seatbelt (SBPL) deny-by-default profile                     |
 | CPU placement      | VM vCPUs                      | QoS class → P-cores vs E-cores (verified: E-only = CPUs 0–5)|
 | CPU real-time      | n/a                           | Mach `THREAD_TIME_CONSTRAINT_POLICY` (p99 wake 4.8 µs)      |
 | Memory limit       | cgroup in VM                  | phys_footprint watchdog (2 ms) + jetsam attr (root only)    |
-| GPU time/memory    | n/a                           | per-capsule token bucket + arena quota vs. working set      |
+| GPU time/memory    | n/a                           | per-capsule share: `max_percent` time cap, `max_inflight` occupancy cap, arena = hard memory cap |
 | Startup            | container + VM                | ~14 ms sandboxed, ~2.4 ms unsandboxed                       |
 
 ## Components
@@ -48,7 +49,8 @@ provide natively, and puts one trusted process, `frostd`, in charge of the GPU.
 | Crate        | Role |
 |--------------|------|
 | `fb-core`    | ABI (arena header, `Job`, `Completion`), SPSC rings in shared memory, arenas, manifest, scheduling (RT, QoS, rusage), `os_sync_wait_on_address` doorbells |
-| `fb-gpu`     | Metal: device, per-capsule queues, kernel registry (built-in MSL + custom), zero-copy wrap, validated batch encoding, job splitting |
+| `fb-gpu`     | Metal: device, per-capsule queues, kernel registry (built-in MSL + custom), zero-copy wrap, validated batch encoding, job splitting, and the **hardware render pipeline** (vertex+fragment, texture aliasing an arena framebuffer) for the graphics plane |
+| `fb-cuda`    | CUDA-compatible runtime over Metal (`cuda` branch): CUDA Driver/Runtime C ABI, CUDA-C→MSL translation, and a CUDA-Q-style GPU statevector simulator. Not NVIDIA CUDA — a compatibility layer for Apple Silicon. See `crates/fb-cuda/README.md` |
 | `fb-capsule` | Seatbelt profile generation and process spawning |
 | `fb-client`  | What a workload links: connect from inherited fds, bump-allocate GPU memory, submit/wait |
 | `frostd`     | Supervisor + broker: `run`, `serve`, `ctl`, `info`, `profile`, `bench-direct` |
@@ -93,9 +95,10 @@ The daemon therefore:
 * ends encoders on dropped batches (an all-rejected batch used to abort the daemon; found by
   the e2e suite)
 * custom MSL kernels are **opt-in per manifest** (`gpu.custom_kernels`). They are a real trust
-  boundary: all arenas live in the daemon's GPU address space, so a hostile kernel could
-  address another capsule's arena. Only enable custom kernels for code you trust. Built-ins
-  bounds-check by their count params.
+  boundary *within a broker*: capsules sharing a trust domain share one GPU address space, so a
+  hostile kernel could address another's arena. Put untrusted custom-kernel capsules in their
+  own `gpu.trust_domain` (or run `--isolate`) and they get a separate broker process with its
+  own GPU address space — see "Trust domains" below. Built-ins bounds-check by their count params.
 
 ## Scheduling
 
@@ -108,9 +111,16 @@ measured confined to the 6 E-cores. `performance` → USER_INTERACTIVE. Hot thre
 **GPU.** Each capsule has its own `MTLCommandQueue`. The dispatcher admits work in priority
 order, subject to:
 
-* **Token bucket**: `gpu_ms_per_sec` with a 100 ms burst window, debited by measured
-  `GPUEndTime − GPUStartTime`
-* **In-flight cap**: 8 command buffers normally, or 1 while yielding
+* **Token bucket (time share)**: `gpu_ms_per_sec` with a 100 ms burst window, debited by
+  measured `GPUEndTime − GPUStartTime`. `gpu.max_percent` is the friendly form — `max_percent
+  = 25` caps the capsule at a quarter of the device (verified: a capsule that floods flat-out
+  is held to ≈19.5% against a 20% cap). Live utilization per capsule shows in `frostd ctl ps`.
+* **In-flight cap (occupancy share)**: at most `gpu.max_inflight` command buffers on the GPU
+  at once (default 8, or 1 while yielding) — bounds how much of the device a capsule can seize
+  *instantaneously*, even within its time budget.
+* **Memory share**: a capsule's GPU-visible memory is exactly its arena (`gpu.arena_mb`), a
+  hard per-capsule cap; the sum across capsules is held under `working_set_fraction` of the
+  device's recommended working set at launch.
 * **Preemption by slicing**: Metal can't preempt a running kernel, so while a higher-priority
   capsule is active (submitted within 20 ms), splittable jobs from lower-priority capsules
   (`vadd`, `saxpy`, `sha256_batch`, `gemv`) are cut into chunks sized from an EWMA of
@@ -119,6 +129,105 @@ order, subject to:
 * **Batching**: up to 64 ready jobs per command buffer, and `CHAIN` jobs share one buffer
   (e.g. all 16 layers of an MLP token)
 * **Keep-warm** (optional, `--keepwarm-us`): tiny periodic dispatch to hold GPU clocks
+
+## Trust domains: strong bounds between containers
+
+The resource caps above bound *how much* GPU a capsule uses. They do **not**, on their own,
+stop a capsule that runs its own GPU code (`custom_kernels`) from *reading another capsule's
+GPU memory*: inside one broker process every arena is wrapped in the same Metal device, so the
+arenas share one GPU virtual address space and a hostile kernel could forge a pointer
+(`gpuAddress`) into a neighbour's arena. A single process is the wrong isolation unit.
+
+The fix is the OS's own boundary. Each process gets its **own GPU virtual address space**, so
+`frostd` runs **one broker process per trust domain**:
+
+```
+ frostd (supervisor)
+ ├─ spawn ─▶ broker "default"  (frostd serve) ── Gpu/MTLDevice ── arenas of its capsules
+ ├─ spawn ─▶ broker "alpha"    (frostd serve) ── Gpu/MTLDevice ── isolated address space
+ └─ spawn ─▶ broker "beta"     (frostd serve) ── Gpu/MTLDevice ── isolated address space
+      routes launch/ps/kill to the right broker over a unix socket; aggregates reports
+```
+
+* A capsule's domain is `gpu.trust_domain` (default `"default"`). Capsules in the **same**
+  domain share one broker — one GPU address space, so they keep fine-grained cross-capsule
+  scheduling (priority, slicing, token buckets) and could share memory zero-copy. Capsules in
+  **different** domains are in **different processes**: a custom kernel in one physically
+  cannot address another's arena, because that memory isn't mapped in its GPU address space.
+* `frostd run --isolate` puts every capsule in its own domain — strong bounds between *each*
+  container. `frostd run a.toml b.toml` with distinct `trust_domain`s does the same per group.
+* The trade-off is explicit: isolation costs the cross-domain fine-grained scheduler (the OS
+  and GPU driver arbitrate between broker processes instead), and a second `MTLDevice`'s
+  startup. The per-capsule resource caps still apply inside each broker. Each capsule's report
+  carries the `broker_pid` that served it, so isolation is verifiable (the e2e test asserts
+  different domains get different `broker_pid`s).
+* Default `frostd run` with one domain stays a single in-process broker — no regression.
+
+## Gravity: the GPU graphics plane
+
+> **Can it run a containerized Linux game?** No — and that limitation is the premise of
+> this whole project. A Linux game container on macOS runs in a VM that has **no Metal
+> access** (see "Why not Docker?"), so it cannot touch this GPU bridge at all. What *can*
+> use the bridge is Frost Bridge's own container primitive: a Seatbelt-sandboxed **native
+> capsule**. The `gravity` capsule is exactly that — a game that runs with no filesystem,
+> no network and no GPU entitlement of its own, reaching the GPU only through `frostd`.
+
+The compute kernels (vadd, gemv, sha256, mlp) produce *numbers*. A game produces *frames*,
+so the `gravity` plane accelerates graphics the way a real engine does: it hands the GPU
+**geometry**, and the **hardware rasterizer** turns it into pixels. There are two paths.
+
+```
+ gravity capsule (sandboxed)                 frostd dispatcher              GPU
+ ┌──────────────────────────┐               ┌───────────────────┐
+ │ step physics (CPU)        │               │ same lane as       │   RENDER (default):
+ │ build triangles:          │               │ compute: priority, │   MTLRenderCommandEncoder
+ │  bg · floor · 1 sprite/   ├─ submit ring ─▶ token bucket,      ├─▶ vertex → fragment →
+ │  ball (6 verts) ─▶ vbuf   │  (DRAW_        │ slicing, per-      │   fixed-function raster
+ │                           │   TRIANGLES)   │ capsule queue      │   into a texture that
+ │ read framebuffer ◀────────┼◀ (zero copy) ──┤                    │   ALIASES the arena
+ │  (already mapped here)     │  complete ring └───────────────────┘   framebuffer
+ └──────────────────────────┘                                       COMPUTE: fb_gravity_render
+```
+
+* **Hardware render pipeline (`draw_triangles`, kernel id 7) — the accelerated path.** The
+  capsule writes triangle geometry into its arena: a gradient background quad, a floor quad,
+  and one quad per ball tagged with a center+radius. The daemon routes the job to an
+  `MTLRenderCommandEncoder` (not the compute batch): a vertex shader maps pixel coordinates
+  to clip space, and a fragment shader draws each ball as an **analytically anti-aliased,
+  shaded disc** with straight-alpha blending. Geometry is *vertex-pulled* from the arena by
+  `vertex_id`, so there is no vertex-descriptor negotiation; one `GVertex` is 48 bytes.
+* **The texture aliases the arena.** The render target is an `MTLTexture` created with
+  `newTextureWithDescriptor:offset:bytesPerRow:` **over the capsule's framebuffer buffer**.
+  On Apple Silicon's unified memory the fixed-function rasterizer therefore writes straight
+  into the same physical pages the capsule reads — no render-to-texture-then-blit, no
+  `glReadPixels`, no copy. Rows are padded to the device's linear-texture alignment
+  (`Gpu::fb_stride_bytes`), which both daemon and capsule compute identically so no stride
+  crosses the ABI. The daemon bounds-checks the framebuffer and vertex `BufRef`s against the
+  capsule's data window before the GPU ever sees them, exactly like a compute job.
+* **Compute rasterizer (`gravity_render`, kernel id 6) — kept for contrast.** A compute
+  shader, one thread per pixel, that loops over the scene. Correct, but O(pixels × balls):
+  at 4,000 sprites it is ~30–45× slower than the hardware path (measured below), which only
+  shades covered fragments. This is the honest reason games use the rasterizer.
+* **It's just another lane.** Either path gets a `priority`, a `gpu_ms_per_sec` budget, a
+  per-capsule queue and preemption-by-slicing for free. A high-priority game therefore holds
+  its frame rate next to a GPU compute flood (measured below) — the bridge *is* the GPU
+  optimization: one trusted scheduler arbitrating the device instead of every workload
+  racing for it. Neither render job is splittable (a frame draws atomically).
+
+* **Pipelining (`--depth N`).** Submitting one frame and waiting for it is round-trip bound
+  (~2,500 fps here). With `--depth N` the capsule keeps N frames in flight — N framebuffers and
+  N vertex buffers in its arena, submitting frame k+N only after frame k retires — so work
+  overlaps and throughput becomes GPU-bound (**~14,100 fps at depth 8, 5.7×**). The daemon
+  caches a render-target texture per framebuffer offset so multi-buffering doesn't rebuild
+  textures. Frames stay byte-identical to depth 1 (tested). At matched submission strategy the
+  brokered path (depth 1 ≈ 2,490 fps) equals direct Metal (≈ 2,440 fps) — the container is
+  essentially free; pipelining is the lever for throughput, and it works just as well through
+  the bridge.
+
+Headless the capsule reports frames/s and per-frame GPU time; `--dump DIR` writes the frames
+as PPM images, `--mode compute` selects the software path, `--balls N` scales the scene,
+`--depth N` pipelines, `--spin` busy-waits (lowest latency). Rendering is deterministic for a
+given seed (the e2e tests render twice and compare a checksum, across paths and depths).
 
 ## Measured (Apple M4, 4P+6E, 16 GB, macOS 27)
 
@@ -131,7 +240,12 @@ order, subject to:
 | MLP 8×1024², per token | **587 µs p50, about 1,625 tok/s**, rel err 1.4e-6 (CPU 1-thread: 3.9 ms) |
 | Wake lateness, 500 µs period, 14 hogs | timeshare p99 4.9–50 ms (178–1,862 misses) → **RT p99 4.8 µs, 0 misses** |
 | High-prio GPU latency next to a 97%-busy flood | p90 **5,744 → 141 µs**, p99 **6,886 → 228 µs** with slicing; flood keeps ~83% of throughput |
+| `gravity` game (hardware render), 854×480, 16 balls | **~1,625 fps**, frame p50 **448 µs**, GPU render p50 **80 µs** |
+| same game, **with vs without the bridge** (854×480, 16 balls, spin) | **CPU only ~86 fps** (frame p50 11.6 ms) → direct Metal, no container **~2,440 fps** → containerized bridge depth 1 **~2,490 fps** (containment is ≈free) → **pipelined depth 8 ~14,100 fps** (5.7×). GPU vs CPU ≈ **29× fps**, render itself ≈ **145×**. `scripts/gravity-vs.sh` |
+| `gravity` hardware render vs compute raster, 1280×720, 4,000 sprites | **536 fps** (GPU 1.2 ms) vs **18 fps** (GPU 52.6 ms) — hardware raster ~30× |
+| `gravity` next to a 97%-busy GPU flood | no slicing **562 fps** (p99 12.5 ms) → with slicing **1,476 fps** (p99 3.4 ms) |
 | GPU budget 100 ms/s | 9.8% GPU busy observed |
+| GPU `max_percent = 20`, capsule flooding flat-out | held to **19.5%** of the device (throttled 5.5 s) |
 | Memory limit 128 MiB | killed at 128.8 MiB peak |
 | Startup | ~14 ms sandboxed (warm), 2.4 ms unsandboxed |
 
@@ -152,8 +266,12 @@ order, subject to:
 
 * `sandbox-exec` is deprecated (but still shipped and used by Apple tooling). The
   replacement path is an App Sandbox / XPC-service design with a signed helper.
-* Hard per-capsule GPU memory isolation needs either trusted kernels only (current) or
-  one broker process per trust domain (separate GPU VA spaces).
+* GPU *time*, *occupancy* and *memory* are capped per capsule (`max_percent`, `max_inflight`,
+  `arena_mb`), and **cross-capsule GPU-memory isolation** is now available via trust domains
+  (see below): capsules in different domains run in different broker processes, so a hostile
+  custom kernel cannot address another domain's GPU memory. Within one domain, `custom_kernels`
+  is still a trust boundary (shared GPU address space) — put untrusted custom-kernel capsules
+  in their own domain, or run with `--isolate`.
 * Splitting covers built-ins. Custom kernels could declare a split spec (per-arg item
   stride + count param) at registration.
 * No sharing of compiled SBPL profiles yet. Caching would cut most of the 14 ms startup.

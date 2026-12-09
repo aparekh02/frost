@@ -14,8 +14,31 @@ cargo build --release
 ./target/release/frostd run capsules/probe.toml       # what can a capsule do? (almost nothing)
 ./target/release/frostd run capsules/crypto-hash.toml capsules/infer-mlp.toml
 ./target/release/frostd run capsules/lat-under-load.toml capsules/hash-flood.toml   # priority slicing
+./target/release/frostd run capsules/gravity.toml     # a game rendered on the GPU through the bridge
+./target/release/frostd run capsules/gravity-demo.toml && open /tmp/gravity-frames   # viewable PPM frames
+scripts/gravity-vs.sh                                 # the game WITH vs WITHOUT the bridge (GPU vs CPU)
 scripts/bench.sh                                      # reproduce all headline numbers
 ```
+
+With vs without the gravity containerization, same game (854×480, 16 balls) on an M4:
+
+| | fps | notes |
+|---|---|---|
+| CPU only, no GPU | ~86 | no acceleration (frame p50 ~11.6 ms) |
+| direct Metal, no container | ~2,440 | synchronous submit→wait |
+| **containerized bridge, depth 1** | ~2,490 | ≈ direct Metal — **containment is essentially free** |
+| **containerized bridge, depth 8** | **~14,100** | **pipelined** (`--depth 8`): frames overlap → GPU-bound |
+
+So the GPU path is **~29× the fps** of CPU (the render itself ~145×); the containerization adds
+~0 overhead at matched submission strategy; and pipelining through the bridge reaches GPU-bound
+throughput (5.7× over synchronous). Reproduce with `scripts/gravity-vs.sh`.
+
+> The `gravity` capsule is the interactive answer to "run a game on the GPU." It is **not**
+> a Linux container — Linux on macOS runs in a VM with no Metal access, which is the reason
+> Frost Bridge exists. It is a native, Seatbelt-sandboxed capsule whose frames are drawn by
+> the GPU's **hardware render pipeline** (vertex+fragment shaders) into a texture that aliases
+> a zero-copy unified-memory framebuffer — ~30× faster than the compute rasterizer at scale
+> (`--mode compute`). See ARCHITECTURE.md § "Gravity: the GPU graphics plane".
 
 Long-lived daemon:
 
@@ -43,9 +66,35 @@ realtime = { period_us = 1000, computation_us = 300, constraint_us = 900 }
 [memory]
 limit_mb = 512
 [gpu]
-arena_mb = 64                    # zero-copy GPU-visible memory
+arena_mb = 64                    # zero-copy GPU-visible memory (also the hard GPU memory cap)
 priority = 50
-gpu_ms_per_sec = 500
+max_percent = 25                 # never use more than 25% of the GPU's time
+max_inflight = 4                 # at most 4 command buffers on the GPU at once
+trust_domain = "tenant-a"        # isolation unit: own broker process = own GPU address space
+```
+
+**Strong bounds between containers.** Two layers:
+- *Resource caps* bound how much a capsule uses: `max_percent` (GPU-time — a capsule flooding
+  flat-out against `max_percent = 20` is held to ≈19.5%), `max_inflight` (instantaneous
+  occupancy), `arena_mb` (GPU memory).
+- *Trust domains* bound what it can **reach**: capsules in different `trust_domain`s run in
+  **separate broker processes**, i.e. separate GPU virtual address spaces, so a hostile custom
+  kernel in one cannot read another's GPU memory. `frostd run --isolate` gives every capsule
+  its own broker. Same domain shares one broker (fine-grained scheduling + zero-copy kept).
+
+```
+$ frostd run --isolate a.toml b.toml     # each container → its own GPU address space
+# report shows a different broker_pid per container
+
+$ frostd run a.toml b.toml               # same (default) domain → one shared broker
+```
+
+`frostd ctl ps` shows each container's live GPU share vs. its cap:
+
+```
+capsule              pid     state    jobs    gpu ms  gpu now/cap   gpu MiB  peak MiB
+capped15           40483        up       1     80.94       8%/15%       300       4.1
+game               40485        up    1501    162.15       6%/40%        16       4.1
 ```
 
 ```rust
@@ -57,7 +106,9 @@ let c = fb.run(fb.job("saxpy_f32").arg(x).arg(y).grid(n as u32).param(n as u32).
 println!("gpu {} ns", c.gpu_ns);
 ```
 
-Built-in kernels: `vadd_f32`, `saxpy_f32`, `gemv_f32`, `sha256_batch`, `noop`. With
+Built-in kernels: `vadd_f32`, `saxpy_f32`, `gemv_f32`, `sha256_batch`, `noop`,
+`gravity_render` (a compute-shader rasterizer), plus `draw_triangles` — the hardware
+render pipeline (vertex+fragment) for the graphics plane. With
 `gpu.custom_kernels = true`, `fb.register_kernel(name, msl_source, entry)` adds your own.
 
 ## Tests
@@ -74,7 +125,7 @@ Latest run (Apple M4, macOS 27.0.1, Rust 1.98.1): **24 passed, 0 failed, 1 ignor
 | `fb-core` unit | 6/6 ✅ | SPSC ring ordering over 2M items, full/empty, **corrupted peer indices contained**, ABI layout stable, manifest validation, cross-thread `os_sync` wake |
 | `fb-capsule` unit | 2/2 ✅ | Seatbelt profile is deny-by-default; a sandboxed shell can't read `/etc/hosts` or write outside its root |
 | `fb-gpu` integration | 7/7 ✅ | zero-copy dispatch on a file-backed `mmap`; SHA-256 (lengths 0–200 B) and GEMV match the CPU; out-of-window/overflow/bad-kernel rejected; custom MSL kernels; **split jobs byte-identical to unsplit**; dropped uncommitted batches don't abort |
-| `workloads` end-to-end | 8/8 ✅ | real `frostd` + real sandboxed capsules (details below) |
+| `workloads` end-to-end | 15/15 ✅ | real `frostd` + real sandboxed capsules (details below) |
 | `fb-client` doctest | 1/1 ✅ | API example compiles |
 
 End-to-end results from that run:
@@ -87,7 +138,14 @@ End-to-end results from that run:
 | `memory_limit_kills_capsule` | killed by watchdog just above its limit |
 | `gpu_workloads_are_correct` | 0 SHA-256 mismatches; MLP rel. error < 1e-3 |
 | `gpu_budget_is_enforced` | 100 ms/s budget → < 16% GPU busy (≈ 9.8% typical) |
+| `gpu_percent_cap_contains_a_capsule` | a capsule declaring `max_percent = 25` that floods the GPU is held under ~a quarter of it |
+| `max_inflight_one_still_correct` | occupancy cap of 1 command buffer still produces correct results |
+| `trust_domains_isolate_brokers` | different `trust_domain`s run in different broker processes (distinct `broker_pid`); same domain shares one |
+| `isolate_flag_gives_each_capsule_its_own_broker` | `run --isolate` gives every container its own broker process / GPU address space |
 | `priority_slicing_protects_latency` | high-prio p90 under a GPU flood: **6,823 µs → 152 µs** |
+| `gravity_renders_frames` | sandboxed game renders on the GPU (both render + compute paths); deterministic (checksum reproducible), **> 120 fps** |
+| `gravity_hardware_render_beats_compute` | the hardware rasterizer spends less GPU time per frame than the compute software rasterizer |
+| `gravity_pipelining_raises_throughput` | `--depth 4` (multi-buffered, pipelined) raises fps >1.5× over depth 1, frames byte-identical |
 | `realtime_policy_bounds_jitter` | p99 wake lateness under 14 CPU hogs: **14,620 µs → 3.5 µs**, 0 misses |
 
 ## Benchmark results

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.frostbridge.frostd</string>
+
+    <!-- The GPU broker, running as a low-level service. Capsules (Seatbelt containers that
+         run CUDA + quantum via fb-cuda) are launched against this broker. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/frostd</string>
+        <string>serve</string>
+        <string>--socket</string>
+        <string>/var/run/frostd.sock</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Compute broker: give it high scheduling priority, don't let the OS throttle it. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/frostd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/frostd.err.log</string>
+
+    <key>WorkingDirectory</key>
+    <string>/usr/local/var/frostbridge</string>
+</dict>
+</plist>

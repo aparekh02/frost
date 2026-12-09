@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 fb-core.workspace = true
 fb-client.workspace = true
+fb-cuda.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 serde_json.workspace = true

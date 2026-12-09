@@ -1,0 +1,6 @@
+# Run SAXPY on the Mac/Intel GPU via OpenCL. Needs an OpenCL ICD (stack/40-opencl.sh).
+kernel  = "saxpy"
+backend = "opencl"
+n       = 4000000
+a       = 2.0
+verify  = true
