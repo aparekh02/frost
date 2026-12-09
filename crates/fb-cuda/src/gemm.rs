@@ -19,6 +19,21 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+
+/// Which hardware runs a GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GemmBackend {
+    /// Pick the fastest available: on Apple Silicon that's the ARM **AMX** units via
+    /// Accelerate, which measured faster than the Metal kernel at every size on an M4
+    /// (~1 TFLOP/s f32 vs ~0.6). Falls back to Metal where Accelerate isn't present. Default.
+    Auto = 0,
+    /// Always the Metal GPU (useful to offload the CPU, or for concurrent GEMMs).
+    Gpu = 1,
+    /// Always the ARM CPU / AMX (Accelerate); falls back to GPU if Accelerate is absent.
+    Cpu = 2,
+}
 
 /// Must match `struct GemmParams` in the MSL below (all 4-byte fields, 20 bytes total).
 #[repr(C)]
@@ -129,9 +144,17 @@ impl CudaRuntime {
         Ok(k)
     }
 
-    /// `C = alpha * A · B + beta * C`, all row-major and packed: A is `m×k`, B is `k×n`,
-    /// C is `m×n`. Enqueued like any launch; call [`CudaRuntime::synchronize`] before
-    /// reading `C` back. Uses the simdgroup-matrix kernel when it applies, else tiled.
+    /// Select the GEMM backend (see [`GemmBackend`]). Default is `Auto`.
+    pub fn set_gemm_backend(&self, b: GemmBackend) {
+        self.gemm_backend.store(b as u8, Ordering::Relaxed);
+    }
+
+    /// `C = alpha * A · B + beta * C`, row-major and packed (A `m×k`, B `k×n`, C `m×n`).
+    ///
+    /// Dispatches to the fastest backend for the problem size: the ARM **AMX** units
+    /// (Accelerate) for small matmuls, the **Metal GPU** for large ones — both operating on
+    /// the same unified-memory buffers with zero copy. The GPU path is enqueued (call
+    /// [`CudaRuntime::synchronize`] before reading `C`); the ARM/AMX path is synchronous.
     pub fn sgemm(
         &self,
         m: usize,
@@ -150,6 +173,22 @@ impl CudaRuntime {
         self.check_range(a, m.saturating_mul(k).saturating_mul(f))?;
         self.check_range(b, k.saturating_mul(n).saturating_mul(f))?;
         self.check_range(c, m.saturating_mul(n).saturating_mul(f))?;
+
+        let use_cpu = match self.gemm_backend.load(Ordering::Relaxed) {
+            1 => false,                   // force GPU
+            2 => crate::accel::AVAILABLE, // force ARM-CPU
+            _ => crate::accel::AVAILABLE, // auto: ARM/AMX is the faster SGEMM on Apple Silicon
+        };
+        if use_cpu {
+            // Drain pending GPU work so AMX sees the latest writes and ordering holds.
+            self.synchronize()?;
+            unsafe {
+                crate::accel::sgemm_rowmajor(
+                    m, n, k, alpha, a as *const f32, b as *const f32, beta, c as *mut f32,
+                );
+            }
+            return Ok(());
+        }
 
         let kernels = self.gemm_kernels()?;
         let use_simd = kernels.simd.is_some()

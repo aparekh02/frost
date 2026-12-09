@@ -7,6 +7,7 @@
 //! The CPU baselines are multi-threaded (rayon-free, std threads) and compiled at -O3, so
 //! this is GPU-vs-a-real-CPU-path, not GPU-vs-strawman.
 
+use fb_cuda::gemm::GemmBackend;
 use fb_cuda::quantum::QuantumState;
 use fb_cuda::CudaRuntime;
 use std::time::Instant;
@@ -37,10 +38,21 @@ fn cpu_gemm(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
     });
 }
 
+fn time_sgemm(rt: &CudaRuntime, backend: GemmBackend, m: usize, n: usize, k: usize, da: u64, db: u64, dc: u64, iters: usize) -> f64 {
+    rt.set_gemm_backend(backend);
+    rt.sgemm_sync(m, n, k, 1.0, da, db, 0.0, dc).unwrap(); // warmup
+    let t = Instant::now();
+    for _ in 0..iters {
+        rt.sgemm(m, n, k, 1.0, da, db, 0.0, dc).unwrap();
+    }
+    rt.synchronize().unwrap();
+    t.elapsed().as_secs_f64() * 1e3 / iters as f64
+}
+
 fn bench_gemm(rt: &CudaRuntime) {
-    println!("\n== Matrix multiply (f32)  —  GPU vs CPU ==");
-    println!("{:>12}  {:>12}  {:>12}  {:>9}", "size", "GPU ms", "CPU ms", "speedup");
-    for &sz in &[256usize, 512, 1024] {
+    println!("\n== Matrix multiply (f32)  —  Metal GPU vs ARM/AMX (Accelerate) vs naive CPU ==");
+    println!("{:>10}  {:>10}  {:>10}  {:>11}  {:>12}", "size", "GPU ms", "AMX ms", "naive ms", "auto picks");
+    for &sz in &[64usize, 128, 256, 512, 1024, 2048, 3072, 4096] {
         let (m, n, k) = (sz, sz, sz);
         let a = vec![0.01f32; m * k];
         let b = vec![0.02f32; k * n];
@@ -50,32 +62,33 @@ fn bench_gemm(rt: &CudaRuntime) {
         rt.copy_to_device(da, &a).unwrap();
         rt.copy_to_device(db, &b).unwrap();
         rt.copy_to_device(dc, &vec![0f32; m * n]).unwrap();
-        rt.sgemm_sync(m, n, k, 1.0, da, db, 0.0, dc).unwrap(); // warmup
 
-        let iters = 20;
-        let t = Instant::now();
-        for _ in 0..iters {
-            rt.sgemm(m, n, k, 1.0, da, db, 0.0, dc).unwrap();
-        }
-        rt.synchronize().unwrap();
-        let gpu_ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let iters = if sz <= 512 { 50 } else { 10 };
+        let gpu_ms = time_sgemm(rt, GemmBackend::Gpu, m, n, k, da, db, dc, iters);
+        let amx_ms = time_sgemm(rt, GemmBackend::Cpu, m, n, k, da, db, dc, iters);
 
-        let mut cc = vec![0f32; m * n];
-        let t = Instant::now();
-        cpu_gemm(m, n, k, &a, &b, &mut cc);
-        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let naive_ms = if sz <= 1024 {
+            let mut cc = vec![0f32; m * n];
+            let t = Instant::now();
+            cpu_gemm(m, n, k, &a, &b, &mut cc);
+            t.elapsed().as_secs_f64() * 1e3
+        } else {
+            f64::NAN // too slow to bother
+        };
 
-        println!("{:>12}  {:>12.3}  {:>12.3}  {:>8.1}x", format!("{sz}³"), gpu_ms, cpu_ms, cpu_ms / gpu_ms);
+        let pick = if amx_ms <= gpu_ms { "AMX" } else { "GPU" };
+        println!("{:>10}  {:>10.3}  {:>10.3}  {:>11.3}  {:>12}", format!("{sz}³"), gpu_ms, amx_ms, naive_ms, pick);
         rt.free(da).unwrap();
         rt.free(db).unwrap();
         rt.free(dc).unwrap();
     }
+    rt.set_gemm_backend(GemmBackend::Auto);
 }
 
 fn bench_mlp(rt: &CudaRuntime) {
     // A matmul-bound MLP forward pass: X[B×D] through L layers of W[D×D].
     let (batch, dim, layers) = (128usize, 1024usize, 6usize);
-    println!("\n== MLP forward (batch {batch}, dim {dim}, {layers} layers)  —  GPU vs CPU ==");
+    println!("\n== MLP forward (batch {batch}, dim {dim}, {layers} layers)  —  ARM/AMX vs GPU vs naive ==");
 
     let x = vec![0.01f32; batch * dim];
     let w: Vec<Vec<f32>> = (0..layers).map(|_| vec![0.005f32; dim * dim]).collect();
@@ -92,22 +105,27 @@ fn bench_mlp(rt: &CudaRuntime) {
         })
         .collect();
     rt.copy_to_device(dx, &x).unwrap();
-    // warmup one layer
-    rt.sgemm_sync(batch, dim, dim, 1.0, dx, dw[0], 0.0, dy).unwrap();
 
-    let iters = 20;
-    let t = Instant::now();
-    for _ in 0..iters {
-        let (mut cur, mut nxt) = (dx, dy);
-        for l in 0..layers {
-            rt.sgemm(batch, dim, dim, 1.0, cur, dw[l], 0.0, nxt).unwrap();
-            std::mem::swap(&mut cur, &mut nxt);
+    let run_chain = |rt: &CudaRuntime, backend: GemmBackend| -> f64 {
+        rt.set_gemm_backend(backend);
+        rt.sgemm_sync(batch, dim, dim, 1.0, dx, dw[0], 0.0, dy).unwrap(); // warmup
+        let iters = 20;
+        let t = Instant::now();
+        for _ in 0..iters {
+            let (mut cur, mut nxt) = (dx, dy);
+            for l in 0..layers {
+                rt.sgemm(batch, dim, dim, 1.0, cur, dw[l], 0.0, nxt).unwrap();
+                std::mem::swap(&mut cur, &mut nxt);
+            }
         }
-    }
-    rt.synchronize().unwrap();
-    let gpu_ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        rt.synchronize().unwrap();
+        t.elapsed().as_secs_f64() * 1e3 / iters as f64
+    };
+    let amx_ms = run_chain(rt, GemmBackend::Cpu);
+    let gpu_ms = run_chain(rt, GemmBackend::Gpu);
+    rt.set_gemm_backend(GemmBackend::Auto);
 
-    // CPU: the same chain.
+    // naive CPU baseline (no ARM acceleration): the same chain.
     let t = Instant::now();
     let mut cur = x.clone();
     let mut nxt = vec![0f32; batch * dim];
@@ -115,9 +133,16 @@ fn bench_mlp(rt: &CudaRuntime) {
         cpu_gemm(batch, dim, dim, &cur, &w[l], &mut nxt);
         std::mem::swap(&mut cur, &mut nxt);
     }
-    let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+    let naive_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    println!("  GPU {gpu_ms:.3} ms   CPU {cpu_ms:.3} ms   speedup {:.1}x", cpu_ms / gpu_ms);
+    println!(
+        "  ARM/AMX {amx_ms:.3} ms   Metal GPU {gpu_ms:.3} ms   naive CPU {naive_ms:.3} ms",
+    );
+    println!(
+        "  -> AMX is {:.1}x faster than naive CPU and {:.2}x vs the GPU path",
+        naive_ms / amx_ms,
+        gpu_ms / amx_ms
+    );
     rt.free(dx).unwrap();
     rt.free(dy).unwrap();
     for p in dw {
