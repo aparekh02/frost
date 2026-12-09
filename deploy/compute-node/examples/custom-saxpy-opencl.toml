@@ -1,0 +1,9 @@
+# Launch YOUR OWN OpenCL kernel. source_file is relative to the jobs directory.
+# Drop both this .toml and my_saxpy.cl into /var/lib/fb-compute/jobs/.
+kernel      = "saxpy"
+backend     = "opencl"
+n           = 1000000
+a           = 1.5
+name        = "saxpy"
+source_file = "my_saxpy.cl"
+verify      = true

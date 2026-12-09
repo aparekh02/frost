@@ -1,0 +1,39 @@
+[package]
+name = "fb-compute"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-backend kernel launcher for a Linux Mac mini: pick NVIDIA CUDA, the Mac/Intel GPU (OpenCL), or CPU per launch."
+
+# Standalone workspace: this crate is deliberately NOT part of the macOS frost-bridge
+# workspace (that one depends on Metal and won't build on Linux). Keeping an empty
+# [workspace] here isolates it so `cargo build` works from this directory on the Mac mini.
+[workspace]
+
+[[bin]]
+name = "fb-compute"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+rayon = "1.10"
+
+# NVIDIA CUDA backend. The provision script installs the CUDA toolkit BEFORE building with
+# --features cuda, so linking libcuda/libnvrtc at build time (dynamic-linking) is fine.
+cudarc = { version = "0.12", default-features = false, features = ["driver", "nvrtc", "dynamic-linking"], optional = true }
+
+# Portable GPU backend (Apple GPU via Mesa rusticl, Intel/AMD iGPU, or NVIDIA via its ICD).
+ocl = { version = "0.19", optional = true }
+
+[features]
+default = []            # CPU-only by default -> always builds anywhere
+cuda = ["dep:cudarc"]
+opencl = ["dep:ocl"]
+all = ["cuda", "opencl"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

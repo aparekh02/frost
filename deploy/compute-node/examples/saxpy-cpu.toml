@@ -1,0 +1,6 @@
+# Run SAXPY on the CPU (always available). Copy into /var/lib/fb-compute/jobs/.
+kernel  = "saxpy"
+backend = "cpu"
+n       = 1000000
+a       = 2.0
+verify  = true

@@ -1,0 +1,25 @@
+[Unit]
+Description=Frost Bridge compute-node job runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fbcompute
+Group=fbcompute
+# rusticl/OpenCL + CUDA env come from /etc/profile.d via this wrapper-free exec; set the
+# essentials explicitly so the service does not depend on an interactive login shell.
+Environment=RUSTICL_ENABLE=asahi
+ExecStart=/usr/local/bin/fb-compute daemon --jobs-dir /var/lib/fb-compute/jobs --results-dir /var/lib/fb-compute/results
+Restart=on-failure
+RestartSec=3
+# Hardening: the runner only needs its own state dir.
+StateDirectory=fb-compute
+ReadWritePaths=/var/lib/fb-compute
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+# Empty cloud-init meta-data; required to sit next to user-data on the CIDATA volume.
+instance-id: frost-compute-001
