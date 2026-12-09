@@ -88,6 +88,42 @@ fn gemm_alpha_beta() {
 }
 
 #[test]
+fn gemm_backends_match_reference() {
+    use fb_cuda::gemm::GemmBackend;
+    let rt = CudaRuntime::new().unwrap();
+    for &(m, n, k) in &[(64usize, 64, 64), (50, 37, 29)] {
+        let a = gen(m * k, 1);
+        let b = gen(k * n, 7);
+        let mut exp = vec![0f32; m * n];
+        cpu_gemm(m, n, k, 1.0, &a, &b, 0.0, &mut exp);
+        for backend in [GemmBackend::Gpu, GemmBackend::Cpu] {
+            rt.set_gemm_backend(backend);
+            let da = rt.malloc(m * k * 4).unwrap();
+            let db = rt.malloc(k * n * 4).unwrap();
+            let dc = rt.malloc(m * n * 4).unwrap();
+            rt.copy_to_device(da, &a).unwrap();
+            rt.copy_to_device(db, &b).unwrap();
+            rt.copy_to_device(dc, &vec![0f32; m * n]).unwrap();
+            rt.sgemm_sync(m, n, k, 1.0, da, db, 0.0, dc).unwrap();
+            let mut got = vec![0f32; m * n];
+            rt.copy_from_device(&mut got, dc).unwrap();
+            for i in 0..m * n {
+                assert!(
+                    (got[i] - exp[i]).abs() <= 1e-2 * (1.0 + exp[i].abs()),
+                    "{backend:?} {m}x{n}x{k} at {i}: {} vs {}",
+                    got[i],
+                    exp[i]
+                );
+            }
+            rt.free(da).unwrap();
+            rt.free(db).unwrap();
+            rt.free(dc).unwrap();
+        }
+    }
+    rt.set_gemm_backend(GemmBackend::Auto);
+}
+
+#[test]
 fn simd_gemm_available_on_this_device() {
     // Informational on failure, not fatal elsewhere; on Apple Silicon it should be true.
     let rt = CudaRuntime::new().unwrap();

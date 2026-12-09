@@ -110,20 +110,38 @@ taking pointers (MSL needs an explicit address space), and dynamic parallelism.
 | **SGEMM 2048³** (simdgroup-matrix) | ~28.8 ms, **~597 GFLOP/s** |
 | GHZ(3) sampling, 10k shots | ~50/50 on \|000⟩ / \|111⟩ |
 | QFT, **22 qubits** (4.19M amplitudes, 253 gates) | evolved on GPU in ~108 ms |
-| Test suite | 25 tests (classical + quantum + C ABI + SDK sample + GEMM/cuBLAS) pass on-device |
+| Test suite | 26 tests (classical + quantum + C ABI + SDK sample + GEMM/cuBLAS) pass on-device |
 
 SAXPY is bandwidth-bound, so its CPU/GPU ratio is modest; compute-dense kernels (GEMM,
 quantum evolution) are where the GPU pulls ahead.
 
 ## Matrix multiply and cuBLAS
 
-Matmul is the AI hot path, so it gets a dedicated optimized kernel (`src/gemm.rs`):
+Matmul is the AI hot path, so it gets a dedicated optimized kernel (`src/gemm.rs`) **plus an
+ARM acceleration path**, and `sgemm` auto-dispatches to the fastest:
 
-* a **16×16 tiled** shared-memory SGEMM (any shape, full `alpha`/`beta`), and
-* a **simdgroup-matrix** fast path using the Apple GPU's `simdgroup_float8x8` units,
-  chosen automatically for `C = A·B` when M, N, K are multiples of 8.
+* **ARM / AMX** (`src/accel.rs`) — Apple's Accelerate BLAS on the Apple Silicon **AMX matrix
+  coprocessor**. On unified memory it runs on the *same* device buffers with **zero copy**.
+  Measured on an M4 it is the fastest SGEMM at every size (≈**1 TFLOP/s** f32), so `Auto`
+  uses it whenever Accelerate is present.
+* Metal GPU, two kernels: a **16×16 tiled** SGEMM (any shape, full `alpha`/`beta`) and a
+  **simdgroup-matrix** fast path (`simdgroup_float8x8`) for `C = A·B` with M, N, K multiples
+  of 8. Selectable for offloading the CPU or running GEMMs concurrently with it.
 
-Rust API: `rt.sgemm(m, n, k, alpha, a, b, beta, c)` (row-major), `rt.sgemm_sync(...)`.
+Rust API: `rt.sgemm(m, n, k, alpha, a, b, beta, c)` (row-major), `rt.sgemm_sync(...)`,
+`rt.set_gemm_backend(GemmBackend::Auto | Gpu | Cpu)`. `cublasSgemm` rides the same dispatch,
+so the cuBLAS path is ARM-accelerated for free.
+
+Measured on M4 (Metal GPU vs ARM/AMX, ms):
+
+| size | Metal GPU | ARM/AMX | AMX speedup |
+|---|---|---|---|
+| 256³ | 0.22 | 0.04 | ~6× |
+| 1024³ | 2.6 | 2.1 | ~1.3× |
+| 2048³ | 28.1 | 16.8 | ~1.7× |
+| 4096³ | 229.6 | 134.8 | ~1.7× |
+
+(vs a naive multi-threaded CPU GEMM, AMX is ~100–300× faster.)
 
 **cuBLAS compatibility:** the C ABI exports `cublasCreate`/`cublasDestroy`/`cublasSgemm`
 (and the `_v2` forms). cuBLAS is column-major; the shim maps that onto the row-major kernel

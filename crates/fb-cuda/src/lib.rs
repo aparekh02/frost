@@ -36,6 +36,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
+pub mod accel;
 pub mod driver;
 pub mod gemm;
 pub mod quantum;
@@ -92,6 +93,9 @@ pub struct CudaRuntime {
     pool: Mutex<Vec<(usize, Retained<Buf>)>>,
     /// Lazily compiled, cached GEMM pipelines (tiled + simdgroup-matrix fast path).
     gemm: Mutex<Option<gemm::GemmKernels>>,
+    /// GEMM backend selector: 0 = auto (ARM/AMX for small, Metal for large), 1 = force GPU,
+    /// 2 = force ARM-CPU (Accelerate/AMX). See [`CudaRuntime::set_gemm_backend`].
+    gemm_backend: std::sync::atomic::AtomicU8,
 }
 
 /// Upper bound on buffers retained in the reuse pool.
@@ -115,6 +119,7 @@ impl CudaRuntime {
             pending: Mutex::new(Vec::new()),
             pool: Mutex::new(Vec::new()),
             gemm: Mutex::new(None),
+            gemm_backend: std::sync::atomic::AtomicU8::new(0),
         }))
     }
 
