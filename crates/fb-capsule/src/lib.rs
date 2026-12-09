@@ -61,6 +61,30 @@ pub fn profile(m: &Manifest, exec: &Path, root: &Path) -> String {
     if m.sandbox.network {
         s.push_str("(allow network* system-socket)\n(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
     }
+    if m.sandbox.gpu_direct {
+        // Direct Metal/GPU compute from inside the sandbox (fb-cuda's own MTLDevice).
+        // The GPU accelerator user clients, the shader-compiler mach services, and the
+        // framework + shader-cache reads Metal needs for headless compute. Scoped as
+        // tightly as headless Metal allows; still deny-by-default for everything else.
+        s.push_str("(allow iokit-open iokit-get-properties)\n");
+        s.push_str("(allow mach-lookup\n");
+        s.push_str("  (global-name \"com.apple.cvmsServ\")\n");
+        s.push_str("  (global-name \"com.apple.MTLCompilerService\")\n");
+        s.push_str("  (global-name \"com.apple.gpumemd.source\")\n");
+        s.push_str("  (global-name \"com.apple.windowserver.active\"))\n");
+        s.push_str("(allow file-read*\n");
+        s.push_str("  (subpath \"/System/Library/Frameworks\")\n");
+        s.push_str("  (subpath \"/System/Library/PrivateFrameworks\")\n");
+        s.push_str("  (subpath \"/System/Library/Extensions\")\n");
+        s.push_str("  (subpath \"/Library/GPUBundles\")\n");
+        s.push_str("  (subpath \"/private/var/db/CVMS\")\n");
+        s.push_str("  (regex #\"^/System/Library/Caches/com\\.apple\\.\"))\n");
+        // GPU/Metal shader caches live under the per-user and temp dirs; allow r/w there.
+        if let Ok(home) = std::env::var("HOME") {
+            s.push_str(&format!("(allow file-read* file-write* (subpath {}))\n", sbpl_str(&real(Path::new(&format!("{home}/Library/Caches"))))));
+        }
+        s.push_str("(allow file-read* file-write* (subpath \"/private/var/folders\"))\n");
+    }
     s
 }
 

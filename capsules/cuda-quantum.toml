@@ -1,0 +1,13 @@
+name = "cuda-quantum"
+exec = "../target/release/cuda-quantum"
+args = ["--n", "1048576", "--qubits", "4", "--shots", "2000"]
+[cpu]
+class = "performance"
+[memory]
+limit_mb = 512
+[gpu]
+arena_mb = 16
+[sandbox]
+# Trusted compute capsule: run fb-cuda's own Metal device in-process (CUDA + quantum),
+# instead of going through the broker. This box is single-purpose, so the capsule is trusted.
+gpu_direct = true

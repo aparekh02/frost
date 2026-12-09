@@ -1,5 +1,11 @@
 # Frost Bridge compute node — provisioning a Mac mini as a Linux CUDA/Rust worker
 
+> **If your goal is to run this repo's `fb-cuda` (CUDA + quantum on Metal), use
+> [`../macos/`](../macos/README.md) instead.** `fb-cuda` is Metal-only and does not run on
+> Linux. This Linux toolkit is for the *other* case: a headless Rust node whose "GPU" is real
+> NVIDIA (Intel Mac mini + eGPU) or the Mac GPU via OpenCL — never `fb-cuda`.
+
+
 This directory turns a Mac mini into a lean, headless Linux machine focused on one job:
 running compute kernels (NVIDIA CUDA **and** the Mac's own GPU) and Rust programs, with a
 small job runner. Everything here runs **on the Mac mini after you pull this branch** —

@@ -159,10 +159,17 @@ pub struct Sandbox {
     pub read: Vec<String>,
     #[serde(default)]
     pub write: Vec<String>,
+    /// Grant the capsule direct Metal/GPU access (IOKit + the shader compiler service +
+    /// framework/shader-cache reads) so it can run fb-cuda's own MTLDevice in-process,
+    /// instead of going through the frostd broker. This is a trust decision: such a capsule
+    /// owns a GPU address space of its own (see the broker-per-domain model). Use only for
+    /// trusted compute capsules on a single-purpose box.
+    #[serde(default)]
+    pub gpu_direct: bool,
 }
 impl Default for Sandbox {
     fn default() -> Self {
-        Sandbox { enabled: true, network: false, read: vec![], write: vec![] }
+        Sandbox { enabled: true, network: false, read: vec![], write: vec![], gpu_direct: false }
     }
 }
 
