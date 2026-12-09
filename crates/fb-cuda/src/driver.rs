@@ -416,3 +416,143 @@ fn error_cstr(code: i32) -> &'static [u8] {
         _ => b"unknown error\0",
     }
 }
+
+// =======================================================================================
+// cuBLAS (subset): SGEMM backed by the optimized Metal GEMM in `crate::gemm`.
+//
+// cuBLAS is column-major. We support the common, packed, non-transposed case and map it to
+// the row-major kernel with the identity  colmajor(C=A·B) == rowmajor_gemm(n,m,k, B, A) ,
+// so nothing is transposed in memory. Strided leading dims / transposes return NOT_SUPPORTED.
+// =======================================================================================
+
+pub const CUBLAS_STATUS_SUCCESS: i32 = 0;
+pub const CUBLAS_STATUS_NOT_INITIALIZED: i32 = 1;
+pub const CUBLAS_STATUS_INVALID_VALUE: i32 = 7;
+pub const CUBLAS_STATUS_EXECUTION_FAILED: i32 = 13;
+pub const CUBLAS_STATUS_NOT_SUPPORTED: i32 = 15;
+
+const CUBLAS_OP_N: i32 = 0;
+
+fn cublas_guard<F: FnOnce() -> Result<(), i32>>(f: F) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => CUBLAS_STATUS_SUCCESS,
+        Ok(Err(code)) => code,
+        Err(_) => CUBLAS_STATUS_EXECUTION_FAILED,
+    }
+}
+
+/// Clone the global runtime (initializing it on first use), without holding the state lock
+/// across the GPU work.
+fn rt_clone() -> Result<Arc<CudaRuntime>, i32> {
+    let mut g = state().lock().unwrap();
+    if g.rt.is_none() {
+        g.rt = Some(CudaRuntime::new().map_err(|_| CUBLAS_STATUS_NOT_INITIALIZED)?);
+    }
+    Ok(g.rt.as_ref().unwrap().clone())
+}
+
+/// `cublasCreate_v2` — sets an opaque non-null handle (state lives in the global runtime).
+#[no_mangle]
+pub extern "C" fn cublasCreate_v2(handle: *mut *mut c_void) -> i32 {
+    cublas_guard(|| {
+        if handle.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let _ = rt_clone()?;
+        unsafe { *handle = 1usize as *mut c_void };
+        Ok(())
+    })
+}
+
+/// `cublasDestroy_v2` — no-op (runtime is process-global).
+#[no_mangle]
+pub extern "C" fn cublasDestroy_v2(_handle: *mut c_void) -> i32 {
+    CUBLAS_STATUS_SUCCESS
+}
+
+/// `cublasSgemm_v2` (column-major): `C = alpha*op(A)*op(B) + beta*C`.
+///
+/// Supported subset: `transa == transb == CUBLAS_OP_N` and packed leading dims
+/// (`lda == m`, `ldb == k`, `ldc == m`). Other cases return `CUBLAS_STATUS_NOT_SUPPORTED`.
+/// A/B/C are device pointers from `cudaMalloc`/`cuMemAlloc`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasSgemm_v2(
+    _handle: *mut c_void,
+    transa: i32,
+    transb: i32,
+    m: i32,
+    n: i32,
+    k: i32,
+    alpha: *const f32,
+    a: *const f32,
+    lda: i32,
+    b: *const f32,
+    ldb: i32,
+    beta: *const f32,
+    c: *mut f32,
+    ldc: i32,
+) -> i32 {
+    cublas_guard(|| {
+        if transa != CUBLAS_OP_N || transb != CUBLAS_OP_N {
+            return Err(CUBLAS_STATUS_NOT_SUPPORTED);
+        }
+        if m <= 0 || n <= 0 || k <= 0 {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if lda != m || ldb != k || ldc != m {
+            return Err(CUBLAS_STATUS_NOT_SUPPORTED);
+        }
+        if alpha.is_null() || beta.is_null() || a.is_null() || b.is_null() || c.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let (alpha, beta) = unsafe { (*alpha, *beta) };
+        let rt = rt_clone()?;
+        // column-major C(m×n) = A·B  ==  row-major sgemm(n, m, k, alpha, B, A, beta, C)
+        rt.sgemm(
+            n as usize,
+            m as usize,
+            k as usize,
+            alpha,
+            b as u64,
+            a as u64,
+            beta,
+            c as u64,
+        )
+        .map_err(|_| CUBLAS_STATUS_EXECUTION_FAILED)?;
+        rt.synchronize().map_err(|_| CUBLAS_STATUS_EXECUTION_FAILED)?;
+        Ok(())
+    })
+}
+
+/// Alias: modern cuBLAS exposes `cublasSgemm` with the same signature as the `_v2` form.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasSgemm(
+    handle: *mut c_void,
+    transa: i32,
+    transb: i32,
+    m: i32,
+    n: i32,
+    k: i32,
+    alpha: *const f32,
+    a: *const f32,
+    lda: i32,
+    b: *const f32,
+    ldb: i32,
+    beta: *const f32,
+    c: *mut f32,
+    ldc: i32,
+) -> i32 {
+    cublasSgemm_v2(handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+}
+
+#[no_mangle]
+pub extern "C" fn cublasCreate(handle: *mut *mut c_void) -> i32 {
+    cublasCreate_v2(handle)
+}
+
+#[no_mangle]
+pub extern "C" fn cublasDestroy(handle: *mut c_void) -> i32 {
+    cublasDestroy_v2(handle)
+}

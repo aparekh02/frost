@@ -60,6 +60,31 @@ fn main() -> anyhow::Result<()> {
     rt.free(db).ok();
     rt.free(dc).ok();
 
+    // -------------------------------------------------------------- CUDA matmul (cuBLAS-class)
+    let gm: usize = workloads::arg("--gemm", 512);
+    let am = rt.malloc(gm * gm * 4)?;
+    let bm = rt.malloc(gm * gm * 4)?;
+    let cm = rt.malloc(gm * gm * 4)?;
+    rt.copy_to_device(am, &vec![0.01f32; gm * gm])?;
+    rt.copy_to_device(bm, &vec![0.02f32; gm * gm])?;
+    rt.copy_to_device(cm, &vec![0f32; gm * gm])?;
+    rt.sgemm_sync(gm, gm, gm, 1.0, am, bm, 0.0, cm)?; // warmup (compiles the GEMM pipeline)
+    let iters = 10;
+    let t_gemm = std::time::Instant::now();
+    for _ in 0..iters {
+        rt.sgemm(gm, gm, gm, 1.0, am, bm, 0.0, cm)?;
+    }
+    rt.synchronize()?;
+    let gemm_ms = t_gemm.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    let gflops = 2.0 * (gm as f64).powi(3) / (gemm_ms * 1e6);
+    let mut c0 = vec![0f32; 1];
+    rt.copy_from_device(&mut c0, cm)?; // C[0] = sum_k 0.01*0.02 = gm*0.0002
+    let gemm_ok = (c0[0] - gm as f32 * 0.0002).abs() <= 1e-2 * gm as f32 * 0.0002 + 1e-3;
+    let gemm_simd = rt.has_simd_gemm();
+    rt.free(am).ok();
+    rt.free(bm).ok();
+    rt.free(cm).ok();
+
     // -------------------------------------------------------------- quantum path (GHZ_n)
     let mut q = QuantumState::new(&rt, qubits)?;
     q.h(0)?;
@@ -82,6 +107,7 @@ fn main() -> anyhow::Result<()> {
         "device": rt.device_name(),
         "unified_memory": rt.unified_memory(),
         "cuda": {"kernel": "vadd", "n": n, "ok": cuda_ok, "ms": cuda_ms},
+        "gemm": {"size": gm, "ok": gemm_ok, "ms": gemm_ms, "gflops": gflops, "simd": gemm_simd},
         "quantum": {
             "circuit": "ghz",
             "qubits": qubits,
