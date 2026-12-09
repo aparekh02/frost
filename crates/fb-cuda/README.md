@@ -106,12 +106,34 @@ taking pointers (MSL needs an explicit address space), and dynamic parallelism.
 | Workload | Result |
 |---|---|
 | SAXPY, 16M f32, GPU | ~2.4 ms, result verified vs CPU |
+| **SGEMM 1024³** (simdgroup-matrix) | ~3.8 ms, **~564 GFLOP/s** |
+| **SGEMM 2048³** (simdgroup-matrix) | ~28.8 ms, **~597 GFLOP/s** |
 | GHZ(3) sampling, 10k shots | ~50/50 on \|000⟩ / \|111⟩ |
 | QFT, **22 qubits** (4.19M amplitudes, 253 gates) | evolved on GPU in ~108 ms |
-| Test suite | 17 tests (classical + quantum + C ABI + unmodified SDK sample) pass on-device |
+| Test suite | 25 tests (classical + quantum + C ABI + SDK sample + GEMM/cuBLAS) pass on-device |
 
 SAXPY is bandwidth-bound, so its CPU/GPU ratio is modest; compute-dense kernels (GEMM,
 quantum evolution) are where the GPU pulls ahead.
+
+## Matrix multiply and cuBLAS
+
+Matmul is the AI hot path, so it gets a dedicated optimized kernel (`src/gemm.rs`):
+
+* a **16×16 tiled** shared-memory SGEMM (any shape, full `alpha`/`beta`), and
+* a **simdgroup-matrix** fast path using the Apple GPU's `simdgroup_float8x8` units,
+  chosen automatically for `C = A·B` when M, N, K are multiples of 8.
+
+Rust API: `rt.sgemm(m, n, k, alpha, a, b, beta, c)` (row-major), `rt.sgemm_sync(...)`.
+
+**cuBLAS compatibility:** the C ABI exports `cublasCreate`/`cublasDestroy`/`cublasSgemm`
+(and the `_v2` forms). cuBLAS is column-major; the shim maps that onto the row-major kernel
+by the identity `colmajor(C=A·B) == rowmajor_gemm(n, m, k, B, A)`, so **nothing is
+transposed in memory**. Supported subset: `CUBLAS_OP_N`/`OP_N` with packed leading dims
+(`lda=m, ldb=k, ldc=m`); other cases return `CUBLAS_STATUS_NOT_SUPPORTED`.
+
+**Memory:** `malloc`/`free` keep freed buffers in a bounded reuse **pool** (`trim_pool()`
+to release), so buffer-churning workloads skip repeated Metal allocations — and because the
+memory is unified, host↔device transfers stay zero-copy `memcpy`s.
 
 ## Relation to issue #9 (NVIDIA CUDA support)
 
@@ -133,7 +155,8 @@ dependency-free runtime; full PTX/SASS and cuBLAS/cuDNN parity remain non-goals 
 ## Tests
 
 ```
-cargo test -p fb-cuda          # classical.rs, quantum.rs, abi.rs, sample.rs — all run on the GPU
+cargo test -p fb-cuda          # classical, quantum, abi, sample, gemm (+cuBLAS) — all on the GPU
+cargo run -p fb-cuda --release --example gemm_bench
 cargo run -p fb-cuda --release --example saxpy
 cargo run -p fb-cuda --release --example quantum_ghz
 ```

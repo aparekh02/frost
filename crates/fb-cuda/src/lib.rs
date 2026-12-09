@@ -37,6 +37,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 pub mod driver;
+pub mod gemm;
 pub mod quantum;
 pub mod translate;
 
@@ -84,7 +85,17 @@ pub struct CudaRuntime {
     queue: Retained<Queue>,
     allocs: Mutex<Vec<Allocation>>,
     pending: Mutex<Vec<Retained<CmdBuf>>>,
+    /// Freed buffers kept for reuse: `(capacity_bytes, buffer)`. `malloc` reuses one of a
+    /// matching size instead of asking Metal for a fresh allocation — a large win for
+    /// workloads that churn buffers (the AI/matmul hot path), and zero extra copies because
+    /// the memory is unified. Bounded by `MAX_POOL` so it can't grow without limit.
+    pool: Mutex<Vec<(usize, Retained<Buf>)>>,
+    /// Lazily compiled, cached GEMM pipelines (tiled + simdgroup-matrix fast path).
+    gemm: Mutex<Option<gemm::GemmKernels>>,
 }
+
+/// Upper bound on buffers retained in the reuse pool.
+const MAX_POOL: usize = 64;
 
 // Metal device/queue/buffer objects are documented thread-safe.
 unsafe impl Send for CudaRuntime {}
@@ -102,6 +113,8 @@ impl CudaRuntime {
             queue,
             allocs: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
+            pool: Mutex::new(Vec::new()),
+            gemm: Mutex::new(None),
         }))
     }
 
@@ -118,6 +131,19 @@ impl CudaRuntime {
     /// `cudaMalloc`: allocate `len` bytes of device memory, returning a device pointer.
     pub fn malloc(&self, len: usize) -> Result<DevicePtr> {
         let len = len.max(1);
+        // Reuse a pooled buffer whose capacity fits without wasting more than ~2x.
+        {
+            let mut pool = self.pool.lock().unwrap();
+            if let Some(idx) = pool
+                .iter()
+                .position(|(cap, _)| *cap >= len && *cap <= len.saturating_mul(2).max(len + 4096))
+            {
+                let (cap, buf) = pool.swap_remove(idx);
+                let base = buf.contents().as_ptr() as u64;
+                self.allocs.lock().unwrap().push(Allocation { base, len: cap, buf });
+                return Ok(base);
+            }
+        }
         let buf = self
             .dev
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
@@ -127,15 +153,27 @@ impl CudaRuntime {
         Ok(base)
     }
 
-    /// `cudaFree`: release a device allocation.
+    /// `cudaFree`: return a device allocation to the reuse pool (released for real once the
+    /// pool is full or [`CudaRuntime::trim_pool`] is called).
     pub fn free(&self, ptr: DevicePtr) -> Result<()> {
         let mut a = self.allocs.lock().unwrap();
-        let before = a.len();
-        a.retain(|al| al.base != ptr);
-        if a.len() == before {
-            bail!("free: unknown device pointer {ptr:#x}");
+        let pos = a
+            .iter()
+            .position(|al| al.base == ptr)
+            .ok_or_else(|| anyhow!("free: unknown device pointer {ptr:#x}"))?;
+        let al = a.swap_remove(pos);
+        drop(a);
+        let mut pool = self.pool.lock().unwrap();
+        pool.push((al.len, al.buf));
+        if pool.len() > MAX_POOL {
+            pool.remove(0); // evict oldest; its buffer is dropped (freed) here
         }
         Ok(())
+    }
+
+    /// Release every buffer held in the reuse pool back to Metal.
+    pub fn trim_pool(&self) {
+        self.pool.lock().unwrap().clear();
     }
 
     /// Resolve a device pointer to its owning buffer and the offset within it.
