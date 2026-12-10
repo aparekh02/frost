@@ -208,7 +208,8 @@ fn selftest_stage(stage: &str) -> Result<()> {
             let t = g.make_target(&buf, 0, w, h)?;
             let d = g.render(&q, &t, &buf, v_off, 3)?.wait();
             anyhow::ensure!(d.ok, "render error: {:?}", d.error);
-            anyhow::ensure!(a.typed::<u32>(2 * stride + 2 * 4, 1)[0] == 0xff00ff00, "rasterized pixel wrong");
+            let px = a.typed::<u32>(2 * stride + 2 * 4, 1)[0];
+            anyhow::ensure!(px == 0xff00ff00, "rasterized pixel wrong: (2,2) = {px:#010x}, want 0xff00ff00 (stride {stride})");
         }
         other => bail!("unknown stage {other}"),
     }

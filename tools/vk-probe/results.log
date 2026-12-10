@@ -32,3 +32,40 @@ baseline         rc=1   kernel_errs=4  FAIL Apple M4 (G16G B1): o[0]=0xdeadbeef 
     k: Dec 10 13:14:02 gravity kernel: asahi_m4: G16: firmware retirement failed: EIO
     k: Dec 10 13:14:02 gravity kernel: asahi_m4: G16: submission pipeline failed: EIO, 1 jobs, 1 issued
 STOPPED at 'baseline' — GPU is probably wedged now; reboot before the next run.
+
+=== 2026-12-10T14:20:27-08:00 boot 32fb1922-31fa-4da0-a163-13987ac06fc5 kernel 7.1.13-509.gravity.fc44.aarch64+16k
+asahi_m4 already logged errors this boot — GPU is likely wedged. Reboot first.
+
+=== 2026-12-10T14:20:38-08:00 boot 32fb1922-31fa-4da0-a163-13987ac06fc5 kernel 7.1.13-509.gravity.fc44.aarch64+16k
+baseline         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 561.421µs
+--transfer       rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 612.439µs
+--barriers       rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 580.045µs
+--dynrender      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 577.795µs
+--robust         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 572.086µs
+--bounds         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 557.736µs
+--pushconst      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 581.961µs
+--numwg          rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 542.527µs
+--cached         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 582.562µs
+--size 4194304   rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 545.818µs
+--dedicated      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 541.801µs
+--push           rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 579.628µs
+--dmabuf         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 577.878µs
+--frost          rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 548.568µs
+all configs passed
+
+=== 2026-12-10T15:28:52-08:00 boot 93c97d82-9f29-469c-948e-4888ea0921e6 kernel 7.3.0-542.gravity.fc44.aarch64+16k
+baseline         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.815965ms
+--transfer       rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.865001ms
+--barriers       rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.91837ms
+--dynrender      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 2.541642ms
+--robust         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.912936ms
+--bounds         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 2.116852ms
+--pushconst      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.65546ms
+--numwg          rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.870419ms
+--cached         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.824716ms
+--size 4194304   rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.690936ms
+--dedicated      rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.882851ms
+--push           rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.694245ms
+--dmabuf         rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.977823ms
+--frost          rc=0   kernel_errs=0  PASS Apple M4 (G16G B1): o[0]=42 in 1.913204ms
+all configs passed

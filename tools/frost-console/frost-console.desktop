@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Frost Console
+Comment=GPU broker, capsules and CUDA lab for the M4
+Exec=python3 /home/user/Documents/frost/tools/frost-console/console.py --open
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Development;Monitor;

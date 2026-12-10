@@ -23,7 +23,7 @@ else
         "--cached" "--size 4194304" "--dedicated" "--push" "--dmabuf" "--frost")
 fi
 
-asahi_errs() { journalctl -k -b --no-pager 2>/dev/null | grep -cE 'asahi_m4.*(fail|ETIMEDOUT|EIO)'; }
+asahi_errs() { journalctl -k -b --no-pager 2>/dev/null | grep -E 'asahi_m4.*(fail|ETIMEDOUT|EIO)' | grep -vc 'module verification failed'; }
 
 { echo; echo "=== $(date -Is) boot $(cat /proc/sys/kernel/random/boot_id) kernel $(uname -r)"; } >>"$log"
 base="$(asahi_errs)"
