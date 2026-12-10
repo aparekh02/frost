@@ -58,3 +58,26 @@ probe then returns EBUSY. Installing it takes one reboot.
 
 `./install.sh` puts the module in `updates/`, runs depmod, and rebuilds the initramfs
 (it keeps `initramfs-*.img.stock-asahi`). Reboot afterwards. It prints the undo command.
+
+## Root cause found (2026-12-10, second hardware session)
+
+The fault is in the compute *launch packet*, not in the kernel or the firmware.
+
+- `ASAHI_MESA_DEBUG=trace` decodes Mesa's compute stream as `Launch` (36 B), `Barrier`,
+  `Stream Terminate`, which is well formed by Mesa's own decoder. The stream lives at
+  `0x2ffff60400` in a 128 KiB buffer `[0x2ffff60000, 0x2ffff80000)`, and the fault VA
+  `0x2ffff80000` is the first unbound byte after that buffer (unit gCDM_CS = the CDM
+  stream fetcher). So the M4 CDM walked the whole buffer instead of stopping at the
+  terminate.
+- `tools/asahi-trace/cdm-raw` submits a hand-built stream with no launch
+  (`600fffff 40000000`, i.e. Barrier + Stream Terminate) through the raw UAPI. On the M4
+  it **completed in 0.714 ms with no fault**, and GL kept rendering afterwards. The
+  kernel compute path, the entry trampoline, the firmware and the CDM terminate all work.
+- So the M4 CDM parses this Mesa build's (Honeykrisp's) launch packet with a different
+  length/layout and loses sync.
+
+A second Honeykrisp/M4 mismatch: render submits are rejected with EINVAL because
+`render::Parameters::valid()` requires the VDM stream (`encoder`) to lie within 4 GiB
+of `CONTEXT_BASE` (0x10_0000_0000; 32-bit `ta_offset`). Honeykrisp puts it at
+`0x2fffb84400`. Mesa's GL driver puts it at `0x1004000000`, and all of its submits run
+(415 in a 7 s es2gears run, zero errors).

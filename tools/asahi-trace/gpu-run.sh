@@ -2,10 +2,10 @@
 # One-shot M4 GPU experiment, run right after a reboot with the patched asahi_m4.
 #
 #   0 preflight   patched module loaded, firmware initialized, no GPU errors yet, M4 visible
-#   1 render      vkcube N frames on the GPU (render firmware health, before the fault)
+#   1 render      OpenGL es2gears on the GPU (render firmware health, before the fault)
 #   2 compute     vk-probe baseline under asahi-trace (Mesa VA layout + compute cdm range)
 #   3 kernel      fault registers, firmware status (init vs fault), driver recovery lines
-#   4 render      vkcube again: does the firmware keep running after a compute fault?
+#   4 render      es2gears again: does the firmware keep running after a compute fault?
 #   5 device      can a new process still open and use the GPU?
 #   6 analysis    which Mesa buffer (if any) contains the fault VA
 #
@@ -27,9 +27,14 @@ mkdir -p "$run"
 sum="$run/summary.txt"
 say() { echo "$*" | tee -a "$sum"; }
 die() { say "ABORT: $*"; exit 1; }
-klog() { journalctl -k -b --no-pager -o short-precise ${1:+--since "$1"} 2>/dev/null | grep -E 'asahi'; }
-start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
-[ $dry = 1 ] && start_ts="$(uptime -s)"   # dry run: analyse the whole boot's log
+# Early-boot kernel lines carry a stale RTC time, so never filter by wall clock:
+# the boot log is the whole -b log, the run log is everything after a journal cursor.
+klog_boot() { journalctl -k -b --no-pager -o short-precise 2>/dev/null | grep -E 'asahi'; }
+cursor="$(journalctl -k -b -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')"
+klog_run() {
+  if [ $dry = 1 ] || [ -z "$cursor" ]; then klog_boot
+  else journalctl -k -b --no-pager -o short-precise --after-cursor="$cursor" 2>/dev/null | grep -E 'asahi'; fi
+}
 
 say "=== gpu-run $(date -Is) dry=$dry kernel=$(uname -r) boot=$(cat /proc/sys/kernel/random/boot_id)"
 
@@ -38,17 +43,17 @@ say "=== gpu-run $(date -Is) dry=$dry kernel=$(uname -r) boot=$(cat /proc/sys/ke
 if [ ! -f "$shim" ]; then
   toolbox run -c frost-kbuild gcc -shared -fPIC -O2 -Wall -o "$shim" "$here/asahi_trace.c" -ldl || die "cannot build asahi_trace.so"
 fi
-command -v vkcube >/dev/null || die "vkcube missing"
+command -v es2gears_wayland >/dev/null || die "es2gears_wayland missing"
 # Rust modules carry no srcversion. Identity = loaded + out-of-tree taint + the init
 # status lines only the patched build prints + the installed file is this build.
 taint="$(cat /sys/module/asahi_m4/taint 2>/dev/null || echo not-loaded)"
 inst="$(modinfo -n asahi_m4)"
 same=$(cmp -s "$inst" "$built" && echo yes || echo no)
 say "module: taint=$taint installed=$inst installed_is_this_build=$same"
-klog "$(uptime -s)" > "$run/kernel-boot.log"
+klog_boot > "$run/kernel-boot.log"
 init_ok=$(grep -c 'firmware accepted initialization graph' "$run/kernel-boot.log")
 init_dump=$(grep -c 'G16: init status_' "$run/kernel-boot.log")
-errs=$(grep -cE 'asahi_m4.*(fail|ETIMEDOUT|EIO)' "$run/kernel-boot.log")
+errs=$(grep -E 'asahi_m4.*(fail|ETIMEDOUT|EIO)' "$run/kernel-boot.log" | grep -vc 'module verification failed')
 say "firmware: init_accepted=$init_ok init_status_lines=$init_dump errors_this_boot=$errs"
 vulkaninfo --summary 2>/dev/null | grep -E 'deviceName' > "$run/devices.txt"
 say "vulkan devices: $(tr -s ' \t\n' ' ' < "$run/devices.txt")"
@@ -63,16 +68,16 @@ else
   gpu_args=(--cpu); vk_dev=(env MESA_VK_DEVICE_SELECT=10005:0)
 fi
 
-render() {  # $1 = label
-  local t0 rc dt
+render() {  # $1 = label. OpenGL (Gallium) render: its command streams sit inside the
+  # driver's 32-bit context window, unlike this Mesa's Vulkan driver (see README).
+  local t0 rc dt ok bad
   t0=$(date +%s.%N)
-  "${vk_dev[@]}" timeout -k 3 30 vkcube --c $frames --wsi wayland > "$run/vkcube-$1.log" 2>&1; rc=$?
+  "${vk_dev[@]}" env LD_PRELOAD="$shim" timeout -k 3 6 es2gears_wayland > "$run/gl-$1.log" 2>&1; rc=$?
   dt=$(echo "$(date +%s.%N) - $t0" | bc)
-  say "render-$1: exit=$rc frames=$frames time=${dt}s gpu=$(grep -m1 -oE 'Selected GPU [0-9]+: [^,]+' "$run/vkcube-$1.log")"
-  if [ $dry = 0 ] && [ $rc = 0 ] && ! grep -q 'Selected GPU [0-9]*: Apple M4' "$run/vkcube-$1.log"; then
-    say "render-$1: vkcube did not run on the Apple M4"; return 90
-  fi
-  return $rc
+  ok=$(grep -c 'SUBMIT ret=0' "$run/gl-$1.log"); bad=$(grep -c 'SUBMIT ret=-1' "$run/gl-$1.log")
+  say "render-$1: GL submits ok=$ok failed=$bad time=${dt}s"
+  [ $dry = 1 ] && return 0
+  [ "$ok" -gt 20 ] && [ "$bad" -eq 0 ]
 }
 
 # ---- 1 render before
@@ -84,7 +89,7 @@ say "compute probe: exit=$prc result=$(grep -E '^(PASS|FAIL|TIMEOUT)' "$run/prob
 sleep 3   # let the driver handle the fault and pass the 1 s abandon deadline
 
 # ---- 3 kernel
-klog "$start_ts" > "$run/kernel-run.log"
+klog_run > "$run/kernel-run.log"
 grep -E 'MMU fault|fault valid|marked faulted|abandoning|pipeline failed|async Work|event service failed|failed Event' "$run/kernel-run.log" | sed 's/^.*kernel: //' | tee -a "$sum"
 
 # ---- 4 render after
@@ -93,7 +98,7 @@ render after; arc=$?
 # ---- 5 device
 LD_PRELOAD="$shim" timeout -k 5 20 "$probe" "${gpu_args[@]}" --pushconst > "$run/probe2.log" 2>&1
 say "second process: exit=$? $(grep -E '^(PASS|FAIL|TIMEOUT)' "$run/probe2.log" | tail -1) $(grep -m1 -E 'VM_BIND failed|Input/output' "$run/probe2.log")"
-klog "$start_ts" > "$run/kernel-run.log"
+klog_run > "$run/kernel-run.log"
 failed=$(grep -cE 'pipeline failed|async Work .* timeout' "$run/kernel-run.log")
 say "device_failed_lines=$failed render_after_exit=$arc"
 
