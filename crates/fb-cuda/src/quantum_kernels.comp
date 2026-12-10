@@ -1,0 +1,35 @@
+#version 450
+// Quantum statevector gate kernel for fb-cuda on Vulkan (Linux). Same algorithm as
+// quantum_kernels.metal: one thread per amplitude pair. A circuit is flushed as one
+// submission; each gate's 48-byte GateP lives in a storage buffer (it would not fit the
+// 32-byte push-constant budget) and the push constant selects the gate.
+layout(local_size_x = 64) in;
+struct GateP { uint target; uint control; uint has_control; uint n; float m[8]; };
+layout(std430, set = 0, binding = 0) buffer S { vec2 s[]; };
+layout(std430, set = 0, binding = 1) readonly buffer G { GateP gates[]; };
+layout(push_constant) uniform P { uint idx; } pc;
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    uint gi = pc.idx;  // fields are read in place (no struct copy out of the buffer)
+    uint half_states = 1u << (gates[gi].n - 1u);
+    if (gid >= half_states) { return; }
+    uint t = gates[gi].target;
+    uint lower = gid & ((1u << t) - 1u);
+    uint upper = (gid >> t) << (t + 1u);
+    uint i0 = upper | lower;
+    uint i1 = i0 | (1u << t);
+    if (gates[gi].has_control != 0u) {
+        if (((i0 >> gates[gi].control) & 1u) == 0u) { return; }
+    }
+    vec2 a0 = s[i0];
+    vec2 a1 = s[i1];
+    vec2 m00 = vec2(gates[gi].m[0], gates[gi].m[1]);
+    vec2 m01 = vec2(gates[gi].m[2], gates[gi].m[3]);
+    vec2 m10 = vec2(gates[gi].m[4], gates[gi].m[5]);
+    vec2 m11 = vec2(gates[gi].m[6], gates[gi].m[7]);
+    s[i0] = cmul(m00, a0) + cmul(m01, a1);
+    s[i1] = cmul(m10, a0) + cmul(m11, a1);
+}

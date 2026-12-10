@@ -1,5 +1,5 @@
 //! A CUDA-Q-style quantum kernel backend: a **statevector simulator whose circuit
-//! evolution runs on the Apple GPU** via Metal.
+//! evolution runs on the GPU** — Metal on macOS, Vulkan (`quantum_kernels.comp`) on Linux.
 //!
 //! An `n`-qubit state is `2^n` complex amplitudes held in a unified-memory device buffer.
 //! Each gate is a Metal compute dispatch over `2^(n-1)` amplitude pairs (see
@@ -23,7 +23,10 @@ use crate::{CudaRuntime, Function, KernelSig, Param};
 use anyhow::{bail, Result};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
 const GATE_SRC: &str = include_str!("quantum_kernels.metal");
+#[cfg(target_os = "linux")]
+const GATE_SRC: &str = include_str!("quantum_kernels.comp");
 
 /// Matches `struct GateP` in `quantum_kernels.metal` (repr-C, 48 bytes).
 #[repr(C)]
@@ -53,7 +56,12 @@ impl QuantumState {
         if !(1..=28).contains(&n) {
             bail!("qubit count {n} out of supported range 1..=28");
         }
-        let module = rt.load_msl(
+        #[cfg(target_os = "macos")]
+        let load = CudaRuntime::load_msl;
+        #[cfg(target_os = "linux")]
+        let load = CudaRuntime::load_glsl;
+        let module = load(
+            rt,
             GATE_SRC,
             vec![KernelSig {
                 name: "qgate".into(),

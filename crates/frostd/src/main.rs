@@ -6,7 +6,8 @@
 //!     --isolate: run each capsule in its own broker process (its own GPU address space)
 //! frostd bench-direct [--iters N]
 //! frostd bench-gravity [--frames N] [--balls N] [--width W] [--height H]  # GPU-direct + CPU baselines
-//! frostd profile <capsule.toml>         # print the generated Seatbelt profile
+//! frostd profile <capsule.toml>         # print the sandbox policy (Seatbelt / Landlock+seccomp)
+//! frostd gpu-selftest [--timeout S]      # staged GPU feature probe, each stage in a child
 //! frostd serve [--socket PATH] [run flags]   # long-lived daemon
 //! frostd ctl [--socket PATH] launch <capsule.toml> | ps | kill <name> | shutdown
 //! ```
@@ -38,12 +39,14 @@ fn real_main() -> Result<()> {
         "bench-gravity" => bench_gravity(rest),
         "serve" => serve(rest),
         "ctl" => ctl(rest),
+        "gpu-selftest" => gpu_selftest(rest),
         "profile" => {
             let p = Path::new(rest.first().context("profile <capsule.toml>")?);
             let m = Manifest::load(p)?;
             let base = p.parent().unwrap_or(Path::new("."));
             let exec = std::fs::canonicalize(base.join(&m.exec)).unwrap_or_else(|_| base.join(&m.exec));
-            print!("{}", fb_capsule::profile(&m, &exec, Path::new("/private/tmp/frost-root")));
+            let root = Config::default().run_dir.join(format!("{}-<ticks>", m.name)).join("root");
+            print!("{}", fb_capsule::profile(&m, &exec, &root));
             Ok(())
         }
         other => bail!("unknown command {other}"),
@@ -54,11 +57,161 @@ fn info() -> Result<()> {
     let g = fb_gpu::Gpu::new()?;
     let (p, e) = fb_core::sched::core_topology();
     println!("gpu:              {}", g.name());
+    println!("backend:          {}", g.backend());
     println!("unified memory:   {}", g.unified_memory());
     println!("working set:      {} MiB recommended", g.recommended_working_set() >> 20);
     println!("cpu:              {p} performance + {e} efficiency cores");
     println!("page size:        {} B", fb_core::page_size());
     println!("kernels:          {:?}", g.kernel_names());
+    #[cfg(target_os = "linux")]
+    {
+        if g.is_software() {
+            println!("WARNING:          software Vulkan device — no GPU acceleration (set FROST_VK_DEVICE, see `frostd gpu-selftest`)");
+        }
+        println!("arena sharing:    {}", g.arena_mode());
+        println!("gpu timestamps:   {} (FROST_VK_TIMESTAMPS)", g.timestamps());
+        let abi = fb_capsule::linux::landlock_abi();
+        println!("sandbox:          landlock ABI {abi}{} + seccomp + user/net/ipc namespaces", if abi >= 9 { " (incl. UNIX-socket connect)" } else { "" });
+        println!("real-time:        SCHED_DEADLINE → SCHED_FIFO → rtkit ({}), RLIMIT_RTTIME {} us",
+            if fb_core::rtkit::available() { "available" } else { "unavailable" }, fb_core::sched::rttime_limit_us());
+        println!("run dir:          {}", Config::default().run_dir.display());
+    }
+    Ok(())
+}
+
+/// Probe the GPU feature by feature, each stage in its own child process with a timeout,
+/// so a driver hang (experimental drivers do hang) is detected, reported and contained to
+/// that stage instead of wedging the daemon. Stops at the first failure.
+fn gpu_selftest(args: &[String]) -> Result<()> {
+    if let Some(i) = args.iter().position(|a| a == "--stage") {
+        return selftest_stage(args.get(i + 1).context("--stage NAME")?);
+    }
+    let secs: u64 = args.iter().position(|a| a == "--timeout").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(15);
+    let exe = std::env::current_exe()?;
+    let stages = ["init", "noop", "vadd", "gemv", "sha256", "custom", "render", "timestamps"];
+    let mut all_ok = true;
+    for st in stages {
+        let t0 = std::time::Instant::now();
+        let mut child = std::process::Command::new(&exe).args(["gpu-selftest", "--stage", st]).stdout(std::process::Stdio::piped()).spawn()?;
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break Some(s);
+            }
+            if t0.elapsed().as_secs() >= secs {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut out = String::new();
+        if let Some(mut so) = child.stdout.take() {
+            use std::io::Read;
+            let _ = so.read_to_string(&mut out);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        match status {
+            Some(s) if s.success() => println!("[ ok ] {st:<11} {ms:>8.1} ms  {}", out.trim()),
+            Some(s) => {
+                println!("[FAIL] {st:<11} {ms:>8.1} ms  {s} {}", out.trim());
+                all_ok = false;
+                break;
+            }
+            None => {
+                println!("[HANG] {st:<11} killed after {secs} s — the GPU driver did not complete this stage.");
+                println!("       The GPU may now be unusable until reboot; frostd will keep working on a software device (FROST_VK_DEVICE=cpu).");
+                all_ok = false;
+                break;
+            }
+        }
+    }
+    if !all_ok {
+        bail!("GPU self-test failed");
+    }
+    println!("all GPU stages passed");
+    Ok(())
+}
+
+fn selftest_stage(stage: &str) -> Result<()> {
+    use fb_core::abi::{kernel, BufRef, Job};
+    if stage == "timestamps" {
+        std::env::set_var("FROST_VK_TIMESTAMPS", "1");
+    }
+    let g = fb_gpu::Gpu::new()?;
+    if stage == "init" {
+        println!("{} — {}", g.name(), g.backend());
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!("frost-selftest-{}", std::process::id()));
+    let (a, buf) = g.create_arena(&dir, 0, 4 << 20)?;
+    let win = fb_gpu::Window { off: 0, len: a.len() as u64 };
+    let mk = |k: u32, args: &[(u64, u64)], grid: u32, p: &[u32]| {
+        let mut j = Job { kernel: k, n_args: args.len() as u16, grid: [grid, 1, 1], ..Default::default() };
+        for (i, &(off, len)) in args.iter().enumerate() {
+            j.args[i] = BufRef { off, len };
+        }
+        j.params[..p.len()].copy_from_slice(p);
+        j
+    };
+    let run = |j: Job| -> Result<u64> {
+        let mut b = g.batch()?;
+        b.encode(&buf, win, &j).map_err(|s| anyhow::anyhow!("rejected: {s:?}"))?;
+        let d = b.commit().wait();
+        anyhow::ensure!(d.ok, "GPU error: {:?}", d.error);
+        Ok(d.gpu_ns)
+    };
+    match stage {
+        "noop" | "timestamps" => {
+            let ns = run(mk(kernel::NOOP, &[(0, 16)], 1, &[41]))?;
+            anyhow::ensure!(a.typed::<u32>(0, 1)[0] == 42, "noop result wrong");
+            println!("gpu {} ns{}", ns, if g.timestamps() { " (timestamp query)" } else { " (host-timed)" });
+        }
+        "vadd" => {
+            let n = 100_000usize;
+            for (i, v) in a.typed::<f32>(0, n).iter_mut().enumerate() { *v = i as f32; }
+            for v in a.typed::<f32>(1 << 20, n).iter_mut() { *v = 1.0; }
+            run(mk(kernel::VADD_F32, &[(0, n as u64 * 4), (1 << 20, n as u64 * 4), (2 << 20, n as u64 * 4)], n as u32, &[n as u32]))?;
+            let c = a.typed::<f32>(2 << 20, n);
+            anyhow::ensure!((0..n).all(|i| c[i] == i as f32 + 1.0), "vadd result wrong");
+        }
+        "gemv" => {
+            let (r, c) = (256usize, 512usize);
+            for v in a.typed::<f32>(0, r * c).iter_mut() { *v = 0.5; }
+            for v in a.typed::<f32>(1 << 20, c).iter_mut() { *v = 2.0; }
+            run(mk(kernel::GEMV_F32, &[(0, (r * c * 4) as u64), (1 << 20, c as u64 * 4), (2 << 20, r as u64 * 4)], (r * 32) as u32, &[r as u32, c as u32]))?;
+            anyhow::ensure!(a.typed::<f32>(2 << 20, r).iter().all(|&y| y == c as f32), "gemv (shared memory + barrier) result wrong");
+        }
+        "sha256" => {
+            a.slice(0, 64).unwrap()[..3].copy_from_slice(b"abc");
+            run(mk(kernel::SHA256_BATCH, &[(0, 16), (1 << 20, 32)], 1, &[1, 3, 16]))?;
+            anyhow::ensure!(a.slice(1 << 20, 4).unwrap() == [0xba, 0x78, 0x16, 0xbf], "sha256(abc) wrong");
+        }
+        "custom" => {
+            #[cfg(target_os = "macos")]
+            let src = "#include <metal_stdlib>\nkernel void k(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * 2; }";
+            #[cfg(not(target_os = "macos"))]
+            let src = "#version 450\nlayout(local_size_x = 64) in;\nlayout(std430, set = 0, binding = 0) buffer O { uint o[]; };\nvoid main() { uint i = gl_GlobalInvocationID.x; o[i] = i * 2u; }";
+            let id = g.register("selftest", src, if cfg!(target_os = "macos") { "k" } else { "main" })?;
+            run(mk(id, &[(0, 4096)], 1024, &[]))?;
+            anyhow::ensure!(a.typed::<u32>(0, 1024)[1023] == 2046, "custom kernel result wrong");
+        }
+        "render" => {
+            let (w, h) = (64usize, 64usize);
+            let stride = g.fb_stride_bytes(w);
+            let v_off = fb_core::round_up(h * stride, 256);
+            let tri = [(0.0f32, 0.0f32), (64.0, 0.0), (0.0, 64.0)];
+            let vs = a.typed::<f32>(v_off, 36);
+            for (i, (x, y)) in tri.iter().enumerate() {
+                vs[i * 12..i * 12 + 12].copy_from_slice(&[0.0, 1.0, 0.0, 1.0, *x, *y, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]);
+            }
+            let q = g.new_queue()?;
+            let t = g.make_target(&buf, 0, w, h)?;
+            let d = g.render(&q, &t, &buf, v_off, 3)?.wait();
+            anyhow::ensure!(d.ok, "render error: {:?}", d.error);
+            anyhow::ensure!(a.typed::<u32>(2 * stride + 2 * 4, 1)[0] == 0xff00ff00, "rasterized pixel wrong");
+        }
+        other => bail!("unknown stage {other}"),
+    }
     Ok(())
 }
 

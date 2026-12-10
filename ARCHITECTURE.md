@@ -275,3 +275,37 @@ given seed (the e2e tests render twice and compare a checksum, across paths and 
 * Splitting covers built-ins. Custom kernels could declare a split spec (per-arg item
   stride + count param) at registration.
 * No sharing of compiled SBPL profiles yet. Caching would cut most of the 14 ms startup.
+
+## Linux port (Asahi on Apple Silicon, or any Linux with Vulkan)
+
+The same daemon, ABI and RPC run on Linux; only the OS mechanisms underneath change. Every
+platform-specific piece sits behind `cfg(target_os)`, and the macOS build is unchanged.
+
+| Piece                 | macOS                                   | Linux                                                                          |
+|-----------------------|-----------------------------------------|--------------------------------------------------------------------------------|
+| Capsule sandbox       | Seatbelt profile via `sandbox-exec`, exec in place | `fb-capsule/src/linux.rs`, run in the forked child before an in-place `execve` (the pid is kept, so the `Hello` pid check holds): own pgroup → close-on-exec everything except the granted fds → rlimits/affinity/nice → `unshare(USER\|IPC[\|NET])` with identity uid/gid maps → `NO_NEW_PRIVS` → **Landlock** → **seccomp** |
+| Filesystem            | SBPL allow-list                          | Landlock handles every fs right the kernel knows (ABI 9 includes `connect()` to pathname UNIX sockets, so D-Bus and the frostd socket are unreachable). Grants: the binary and its ELF interpreter (exec), the shared libraries, `/dev/null` and friends, its own `/proc/self`, its root (rw), and the manifest's `sandbox.read`/`write`. `gpu_direct` adds `/dev/dri` with device ioctls plus the Vulkan/Mesa discovery files |
+| Network               | SBPL `network*` deny                     | private, empty network namespace and Landlock TCP bind/connect deny (`sandbox.network = true` keeps the host netns) |
+| Processes             | `process-fork` deny                      | seccomp: `clone` without `CLONE_THREAD` → EPERM, `clone3` → ENOSYS (libc falls back to `clone`), plus ptrace/mount/namespaces/bpf/io_uring/keyring/module syscalls denied; exec of anything but its own binary is denied by Landlock |
+| IPC / signals         | SBPL                                     | IPC namespace; Landlock scopes abstract UNIX sockets and signals to the capsule |
+| Core classes          | QoS → P/E cores                          | affinity mask from `cpu_capacity` (P = cpu0,7-9 and E = cpu1-6 on the M4) + nice 10 for the background class |
+| Real-time             | Mach time-constraint policy (any thread) | the capsule asks frostd over `FROST_SCHED_FD`; frostd checks that the thread belongs to the capsule and against the manifest budget, then grants `SCHED_DEADLINE` → `SCHED_FIFO` → rtkit `SCHED_RR`; `RLIMIT_RTTIME` bounds it |
+| Wait/wake             | `os_sync_wait_on_address`                | shared futex on the arena's control page                                        |
+| GPU                   | Metal                                    | Vulkan (`fb-gpu/src/vulkan.rs`): one device, push-descriptor storage buffers and 32 B push constants per dispatch, `robustBufferAccess`, plus naga `ReadZeroSkipWrite` bounds checks on every shader |
+| Arena                 | one file mapping, `newBufferWithBytesNoCopy` | control pages are a memfd; the data region is GPU memory exported as a **dma-buf** (falling back to host-pointer import); both are mapped contiguously, so `ArenaHeader`/rings/offsets are identical. The capsule receives `FROST_ARENA_DATA_FD` and maps the same two fds |
+| Kernels               | MSL                                      | GLSL 450 compiled in-process to SPIR-V (built-ins in `fb-gpu/src/glsl/`; custom kernels are validated to use only the shared layout) |
+| Graphics plane        | render into a texture aliasing the arena | dynamic rendering into an optimal-tiling image, then a copy into the arena framebuffer in the same submission (`stride = round_up(w*4, 256)` as on Metal) |
+| `fb-cuda`             | CUDA-C → MSL                             | CUDA-C → GLSL (one module per kernel and block shape, cached); pointers are host-visible GPU memory, so `DevicePtr` is still a host address and the C ABI is unchanged (`libfb_cuda.so`) |
+
+Within one trust domain the Linux backend is stricter than Metal. A custom kernel can only
+touch the descriptor ranges frostd bound after validating them against the capsule's
+window, because SPIR-V access is bounds-checked. Separate domains still get separate broker
+processes, and therefore separate GPU address spaces.
+
+Oversized jobs: on a device whose `maxStorageBufferRange` is smaller than an argument
+(llvmpipe: 128 MiB), splittable built-ins are split into in-range dispatches automatically.
+Other kernels get `BadArgs`.
+
+Experimental drivers: see `deploy/linux/README.md` for the M4 bring-up hang and the
+safety valves it motivated (`FROST_VK_TIMESTAMPS`, `FROST_VK_TIMEOUT_MS`,
+`FROST_VK_DEVICE`, `frostd gpu-selftest`).

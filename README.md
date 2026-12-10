@@ -54,6 +54,22 @@ Useful flags for `run`/`serve`: `--rt` (real-time dispatcher thread), `--slice-u
 `--no-slicing`, `--keepwarm-us N`, `--idle-spin-us N`, `--no-watchdog`, `--json`, `--quiet`.
 Use `frostd profile <capsule.toml>` to print the generated Seatbelt profile.
 
+## Linux (Asahi on Apple Silicon, or any Linux with Vulkan)
+
+The same capsules, broker, ABI and RPC run natively on Linux. Instead of Seatbelt, capsules
+are confined with unprivileged user/net/IPC namespaces, Landlock and seccomp. Instead of
+Metal, the GPU is driven through Vulkan (Honeykrisp on Apple GPUs, any Mesa or vendor
+driver, llvmpipe as fallback) with GLSL kernels compiled in-process. `fb-cuda` translates
+CUDA-C to GLSL and builds as `libfb_cuda.so`. See **[deploy/linux/](deploy/linux/README.md)**
+and ARCHITECTURE.md § "Linux port".
+
+```bash
+deploy/linux/build.sh --release        # uses a toolbox if the host has no C toolchain
+./target/release/frostd info           # backend, Landlock ABI, rtkit, arena sharing mode
+./target/release/frostd gpu-selftest   # stage-by-stage GPU probe, each stage in a child with a timeout
+./target/release/frostd run capsules/probe.toml capsules/cuda-quantum.toml
+```
+
 ## Writing a capsule
 
 ```toml

@@ -58,7 +58,11 @@ impl Frost {
             std::env::var(k).with_context(|| format!("{k} not set — not running under frostd?"))?.parse().context(k.to_string())
         };
         let ctl = unsafe { UnixStream::from_raw_fd(fd(proto::ENV_CTL_FD)?) };
-        let arena = Arena::from_fd(fd(proto::ENV_ARENA_FD)?)?;
+        // Linux: control pages and GPU data region arrive as two fds (memfd + dma-buf).
+        let arena = match fd(proto::ENV_ARENA_DATA_FD) {
+            Ok(data) => Arena::from_split_fds(fd(proto::ENV_ARENA_FD)?, data)?,
+            Err(_) => Arena::from_fd(fd(proto::ENV_ARENA_FD)?)?,
+        };
         let bell = match fd(proto::ENV_BELL_FD) {
             Ok(b) => Some(Arena::from_fd(b)?),
             Err(_) => None,

@@ -53,11 +53,27 @@ pub struct Config {
     pub active_window_us: u64,
 }
 
+/// Where per-capsule roots and the bell page live: `/private/tmp/frost-$UID` on macOS;
+/// `$XDG_RUNTIME_DIR/frost` (a private per-user tmpfs) or `/tmp/frost-$UID` on Linux.
+fn default_run_dir(uid: u32) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(format!("/private/tmp/frost-{uid}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(d) if Path::new(&d).is_dir() => Path::new(&d).join("frost"),
+            _ => PathBuf::from(format!("/tmp/frost-{uid}")),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let uid = unsafe { libc::getuid() };
         Config {
-            run_dir: PathBuf::from(format!("/private/tmp/frost-{uid}")),
+            run_dir: default_run_dir(uid),
             idle_spin_us: 2000,
             max_batch: 64,
             realtime_dispatcher: false,
@@ -284,7 +300,9 @@ impl Daemon {
 
         // ---- arena: create, lay out, unlink (fd-only), wire, prefault
         let apath = dir.join("arena");
-        let arena = Arena::create(&apath, layout.arena_len)?;
+        // macOS: one file-backed mapping wrapped zero-copy by Metal. Linux: a memfd for the
+        // control pages + a GPU dma-buf for the data region, mapped contiguously.
+        let (arena, gbuf) = self.gpu.create_arena(&apath, layout.data_off, layout.arena_len)?;
         std::fs::remove_file(&apath).ok();
         unsafe {
             let base = arena.as_ptr();
@@ -307,7 +325,6 @@ impl Daemon {
                 self.log(&m.name, &format!("warning: could not wire arena: {e}"));
             }
         }
-        let gbuf = unsafe { self.gpu.wrap(arena.as_ptr(), arena.len())? };
         let queue = self.gpu.new_queue()?;
 
         // ---- control socket
@@ -334,24 +351,45 @@ impl Daemon {
             layout,
         });
 
-        let env = vec![
+        let mut env = vec![
             (proto::ENV_CTL_FD.to_string(), theirs.as_raw_fd().to_string()),
             (proto::ENV_ARENA_FD.to_string(), slot.arena.fd().to_string()),
             (proto::ENV_BELL_FD.to_string(), self.bell.fd().to_string()),
             (proto::ENV_CAPSULE.to_string(), m.name.clone()),
             (proto::ENV_ROOT.to_string(), root.display().to_string()),
         ];
+        let mut inherit = vec![theirs.as_raw_fd(), slot.arena.fd(), self.bell.fd()];
+        if let Some(dfd) = slot.arena.data_fd() {
+            env.push((proto::ENV_ARENA_DATA_FD.to_string(), dfd.to_string()));
+            inherit.push(dfd);
+        }
+        // Linux: a capsule cannot raise its own scheduling class (no CAP_SYS_NICE, and it
+        // never sees D-Bus); real-time requests go over this channel to frostd, which
+        // checks them and grants via SCHED_DEADLINE / SCHED_FIFO / rtkit. (On macOS any
+        // thread may request the Mach real-time band itself.)
+        #[cfg(target_os = "linux")]
+        let sched = {
+            let (a, b) = UnixStream::pair()?;
+            env.push((proto::ENV_SCHED_FD.to_string(), b.as_raw_fd().to_string()));
+            inherit.push(b.as_raw_fd());
+            Some((a, b))
+        };
         let mut child = fb_capsule::spawn(fb_capsule::SpawnSpec {
             manifest: &m,
             exec,
             root: root.clone(),
-            inherit: vec![theirs.as_raw_fd(), slot.arena.fd(), self.bell.fd()],
+            inherit,
             env,
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
         })?;
         drop(theirs);
         let pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        let sched = sched.map(|(a, b)| {
+            drop(b);
+            a
+        });
         slot.pid.store(pid, Ordering::Release);
         self.log(&m.name, &format!("started pid={pid} qos={:?} arena={}MiB prio={} gpu_cap={}% max_inflight={}", fb_capsule::qos_for(m.cpu.class), layout.arena_len >> 20, m.gpu.priority, m.gpu.budget_ms_per_sec() / 10, m.gpu.max_inflight));
 
@@ -414,6 +452,12 @@ impl Daemon {
             let slot = slot.clone();
             let gpu = self.gpu.clone();
             th.push(std::thread::spawn(move || control(ours, slot, gpu)));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(sock) = sched {
+            let slot = slot.clone();
+            let d = self.clone();
+            th.push(std::thread::spawn(move || sched_broker(sock, slot, d)));
         }
         self.threads.lock().unwrap().extend(th);
 
@@ -554,6 +598,41 @@ fn control(sock: UnixStream, slot: Arc<Slot>, gpu: Arc<Gpu>) {
     }
 }
 
+/// Serve one capsule's real-time requests (Linux). Only threads of the capsule's own
+/// process are accepted, parameters must be consistent, and a manifest that declares
+/// `cpu.realtime` caps the request at that budget. Every grant is additionally bounded by
+/// the capsule's RLIMIT_RTTIME (a runaway real-time thread is killed by the kernel), and
+/// is logged.
+#[cfg(target_os = "linux")]
+fn sched_broker(sock: UnixStream, slot: Arc<Slot>, d: Arc<Daemon>) {
+    use fb_core::proto::{SchedReq, SchedResp};
+    let Ok(mut w) = sock.try_clone() else { return };
+    let mut r = BufReader::new(sock);
+    while let Ok(Some(req)) = proto::recv::<_, SchedReq>(&mut r) {
+        let SchedReq::Realtime { tid, period_ns, computation_ns, constraint_ns } = req;
+        let pid = slot.pid.load(Ordering::Acquire);
+        let over_budget = slot.manifest.cpu.realtime.is_some_and(|rt| computation_ns > rt.computation_us * 1000 || (period_ns != 0 && rt.period_us != 0 && computation_ns * rt.period_us * 1000 > rt.computation_us * 1000 * period_ns));
+        let resp = if over_budget {
+            SchedResp::Error { msg: "request exceeds the manifest's cpu.realtime budget".into() }
+        } else if tid <= 0 || !Path::new(&format!("/proc/{pid}/task/{tid}")).exists() {
+            SchedResp::Error { msg: format!("thread {tid} is not part of capsule pid {pid}") }
+        } else if computation_ns == 0 || computation_ns > constraint_ns.max(1) || (period_ns != 0 && constraint_ns > period_ns) {
+            SchedResp::Error { msg: "invalid real-time parameters".into() }
+        } else {
+            match fb_core::sched::grant_realtime(pid, tid, period_ns, computation_ns, constraint_ns) {
+                Ok(policy) => {
+                    d.log(&slot.name, &format!("real-time granted to tid {tid}: {policy}"));
+                    SchedResp::Ok { policy }
+                }
+                Err(e) => SchedResp::Error { msg: format!("{e:#}") },
+            }
+        };
+        if proto::send(&mut w, &resp).is_err() {
+            break;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // watchdog
 
@@ -596,12 +675,12 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             eprintln!("frostd: RT dispatcher unavailable: {e}");
         }
     }
-    let bell_arena = bell.clone();
+    let _bell_arena = bell.clone(); // keeps the bell page mapped
     let bell = unsafe { &*(bell.as_ptr() as *const BellPage) };
     let mut lanes: Vec<Lane> = Vec::new();
     // Keep-warm pulse: noop into a scratch word past the bell header.
     let warm = if cfg.keepwarm_us > 0 {
-        let buf = unsafe { gpu.wrap(bell_arena.as_ptr(), bell_arena.len()) }.ok();
+        let buf = gpu.alloc(fb_core::page_size()).ok();
         let q = gpu.new_queue().ok();
         buf.zip(q)
     } else {

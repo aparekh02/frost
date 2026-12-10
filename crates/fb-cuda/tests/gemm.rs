@@ -124,6 +124,7 @@ fn gemm_backends_match_reference() {
 }
 
 #[test]
+#[cfg(target_os = "macos")] // simdgroup matrices are an Apple-GPU Metal feature
 fn simd_gemm_available_on_this_device() {
     // Informational on failure, not fatal elsewhere; on Apple Silicon it should be true.
     let rt = CudaRuntime::new().unwrap();
