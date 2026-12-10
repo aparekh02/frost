@@ -1,0 +1,219 @@
+diff --git a/drivers/gpu/drm/asahi/g16_runtime.rs b/drivers/gpu/drm/asahi/g16_runtime.rs
+index 9d818e2a4..b44d64561 100644
+--- a/drivers/gpu/drm/asahi/g16_runtime.rs
++++ b/drivers/gpu/drm/asahi/g16_runtime.rs
+@@ -26,6 +26,10 @@ pub(crate) struct FirmwareQueues {
+     render_count: u64,
+     compute_count: u64,
+     pub(crate) last: [Option<Stamp>; 2],
++    /// Set when a Work on this queue faulted and was abandoned. Its firmware
++    /// ring position is no longer trustworthy, so the queue refuses new work
++    /// (userspace sees a lost context) instead of poisoning the whole device.
++    dead: bool,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -67,6 +71,7 @@ pub(crate) fn new(priority: u32) -> Self {
+             render_count: *crate::module_parameters::fw_counter_start.value(),
+             compute_count: *crate::module_parameters::fw_counter_start.value(),
+             last: [None; 2],
++            dead: false,
+         }
+     }
+ 
+@@ -105,6 +110,8 @@ pub(super) struct Flight {
+     queues: [(u64, u32); 2],
+     channels: [(usize, u32); 2],
+     render: Option<RenderFlight>,
++    /// When firmware reported a fault/timeout naming this Work.
++    fault: Option<Instant<Monotonic>>,
+ }
+ 
+ /// One channel message for all staged commands on this firmware queue.
+@@ -586,6 +593,63 @@ fn report_failed_event(&self, base: u64, kind: u32, cursor: u32) -> Result {
+         Ok(())
+     }
+ 
++    /// Log the MMU fault registers and firmware status blocks after a fault or
++    /// timeout event. The M4 driver had no fault readout, so a faulting Work
++    /// was indistinguishable from a hang. Offsets: G14X+ FAULT_INFO/FAULT_ADDR
++    /// (0xd8c0/0xd8c8) and the older FAULT_INFO (0x17030), raw.
++    fn report_fault_state(&self) {
++        let dev = self.dev.as_ref();
++        if let Some(guard) = self._sgx.try_access() {
++            let r64 = |off: usize| -> u64 {
++                let lo = guard.try_read32(off).unwrap_or(0xdead_dead);
++                let hi = guard.try_read32(off + 4).unwrap_or(0xdead_dead);
++                (u64::from(hi) << 32) | u64::from(lo)
++            };
++            let info = r64(0xd8c0);
++            let addr = r64(0xd8c8);
++            let old = r64(0x17030);
++            dev_err!(dev, "G16: MMU fault info={:#018x} addr_reg={:#018x} (va~{:#x}) info_old={:#018x}\n",
++                     info, addr, addr << 6, old);
++            if info & 1 != 0 {
++                dev_err!(dev, "G16: fault valid: unit={:#x} reason={} sideband={:#x} read={}\n",
++                         (info >> 9) & 0xff, (info >> 1) & 7, (info >> 23) & 0x7f, (info >> 5) & 1);
++            }
++        }
++        // Dump the firmware status blocks so the halt/resume fields can be
++        // identified (M1 FwStatus: halt_count, halted, resume).
++        if let Some(fw) = self._firmware_space.as_ref() {
++            let p = crate::g16_fw::RootPointers::bootstrap();
++            for (name, va, len) in [("status_a", p.status_a, 0x40u64), ("status_b", p.status_b, 0x80)] {
++                for off in (0..len).step_by(16) {
++                    let w = |o: u64| fw.read_u32(va + off + o).unwrap_or(0xdead_dead);
++                    dev_err!(dev, "G16: {} +{:#04x}: {:08x} {:08x} {:08x} {:08x}\n",
++                             name, off, w(0), w(4), w(8), w(12));
++                }
++            }
++        }
++    }
++
++    /// Mark the Works named by a fault/timeout event. A negative slot names
++    /// nothing; then blame outstanding compute Works (render keeps running),
++    /// or every Work if only render is outstanding.
++    fn mark_faulted(&mut self, slot: i32) {
++        let now = Instant::now();
++        let any_compute = self.flights.iter().any(|f| f.render.is_none());
++        let mut marked = 0;
++        for flight in self.flights.iter_mut() {
++            let hit = if slot >= 0 {
++                flight.stamps.iter().flatten().any(|s| s.event == slot as u32)
++            } else {
++                !any_compute || flight.render.is_none()
++            };
++            if hit && flight.fault.is_none() {
++                flight.fault = Some(now);
++                marked += 1;
++            }
++        }
++        dev_err!(self.dev.as_ref(), "G16: event slot {} -> {} Work(s) marked faulted\n", slot, marked);
++    }
++
+     /// Dispatch events by the outstanding Work identity, never by the most
+     /// recently submitted job. Completion notifications are hints; stamps and
+     /// ring retirement remain authoritative even if event bits coalesce.
+@@ -620,6 +684,19 @@ fn service_flights(&mut self) -> Result {
+                 fw.write_live(STATE, &((cursor + 1) & 255).to_le_bytes())?;
+                 continue;
+             }
++            // EventMsg::Fault (0) and EventMsg::Timeout { counter, unk_8,
++            // event_slot } (4). The firmware reports a faulting Work this way;
++            // event_slot is -1 when it cannot name the stamp slot. Fail only
++            // the Works involved and keep servicing the device.
++            if kind == 0 || kind == 4 {
++                let slot = if kind == 4 { fw.read_u32(base + 12)? as i32 } else { -1 };
++                self.report_failed_event(base, kind, cursor)?;
++                self.report_fault_state();
++                self.mark_faulted(slot);
++                let fw = self._firmware_space.as_mut().ok_or(EIO)?;
++                fw.write_live(STATE, &((cursor + 1) & 255).to_le_bytes())?;
++                continue;
++            }
+             let mut selected = None;
+             for (index, flight) in self.flights.iter().enumerate() {
+                 if let Some(render) = &flight.render {
+@@ -682,6 +759,34 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+             );
+         })?;
+         let config = g16_fw::MainConfig::bootstrap(g16_fw::BUNDLE_ADDRESS);
++        // A faulted Work the firmware has not finished within this window is
++        // abandoned: its fence fails, its queue is quarantined, and its Work
++        // and scratch are leaked (firmware may still reference them).
++        if let Some(index) = self
++            .flights
++            .iter()
++            .position(|f| f.fault.is_some_and(|t| t.elapsed().as_millis() >= 1000) && !self.stamps_done(f).unwrap_or(false))
++        {
++            let flight = self.flights.remove(index).map_err(|_| EIO)?;
++            dev_err!(self.dev.as_ref(), "G16: abandoning faulted Work {:#x} context {} (render={})\n",
++                     flight.id, flight.context, flight.render.is_some());
++            if let Some(render) = &flight.render {
++                if let Some(pool) = self.tvb_pools.iter_mut().find(|p| p.root == render.root) {
++                    pool.release_scene(render.scene);
++                }
++            }
++            let mut owner = flight.owner.lock();
++            owner.dead = true;
++            owner.pending -= 1;
++            if owner.pending == 0 {
++                owner.events = None;
++            }
++            drop(owner);
++            self.context_users[flight.context as usize] -= 1;
++            let id = flight.id;
++            core::mem::forget(flight.scratch);
++            return Ok(Some((id, Err(EIO))));
++        }
+         for index in 0..self.flights.len() {
+             let flight = &self.flights[index];
+             if !self.stamps_done(flight)? {
+@@ -736,6 +841,7 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+                 .as_ref()
+                 .is_some_and(|r| r.events.memory_limit);
+             let id = flight.id;
++            let faulted = flight.fault.is_some();
+             let render_work = flight.render.is_some();
+             if let Some(render) = &flight.render {
+                 let pool = self
+@@ -762,12 +868,21 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+             for pending in &mut self.flights {
+                 pending.started = now;
+             }
+-            return Ok(Some((id, if limited { Err(ENOMEM) } else { Ok(()) })));
++            return Ok(Some((
++                id,
++                if faulted {
++                    Err(EIO)
++                } else if limited {
++                    Err(ENOMEM)
++                } else {
++                    Ok(())
++                },
++            )));
+         }
+         if let Some(flight) = self
+             .flights
+             .iter()
+-            .find(|f| f.started.elapsed().as_millis() >= 10000)
++            .find(|f| f.fault.is_none() && f.started.elapsed().as_millis() >= 10000)
+         {
+             dev_err!(
+                 self.dev.as_ref(),
+@@ -1053,6 +1168,9 @@ pub(crate) fn submit_render(
+         dependencies: &[Option<Stamp>; 2],
+     ) -> Result<Receipt> {
+         let mut queue = queues.lock();
++        if queue.dead {
++            return Err(ENODEV);
++        }
+         let root = owner.lock().roots().low;
+         let initbm = !self
+             .tvb_pools
+@@ -1310,6 +1428,7 @@ fn submit_render_pool(
+                     (queue.priority as usize * 3, (epochs[0] + 1) & 255),
+                     (queue.priority as usize * 3 + 1, (epochs[1] + 1) & 255),
+                 ],
++                fault: None,
+                 render: Some(RenderFlight {
+                     addresses: a,
+                     client: owner,
+@@ -1490,6 +1609,9 @@ pub(crate) fn submit_compute(
+         dependencies: &[Option<Stamp>; 2],
+     ) -> Result<Receipt> {
+         let mut queue = queues.lock();
++        if queue.dead {
++            return Err(ENODEV);
++        }
+         let mut client = owner.lock();
+         self.reserve_flight(
+             &queue,
+@@ -1649,6 +1771,7 @@ fn submit_compute_queue(
+                 queues: [(pointers, head), (0, 0)],
+                 channels: [(channel, (epoch + 1) & 255), (usize::MAX, 0)],
+                 render: None,
++                fault: None,
+             },
+             GFP_KERNEL,
+         )?;

@@ -1,0 +1,34 @@
+
+=== 2026-12-10T13:14:02-08:00 boot 7e89c2f7-6ad4-4220-b36b-405f3e861115 kernel 7.1.13-509.gravity.fc44.aarch64+16k
+baseline         rc=1   kernel_errs=4  FAIL Apple M4 (G16G B1): o[0]=0xdeadbeef (want 42) in 930.55µs
+    vk-probe: Opt { cpu: false, push: false, dmabuf: false, dedicated: false, cached: false, robust: false, bounds: false, pushconst: false, numwg: false, dynrender: false, barriers: false, transfer: false, size: 16384, timeout_ms: 5000 }
+    vk-probe: device Apple M4 (G16G B1) (INTEGRATED_GPU)
+    vk-probe: memory type 0 DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, size 16384
+    vk-probe: submitting
+    FAIL Apple M4 (G16G B1): o[0]=0xdeadbeef (want 42) in 930.55µs
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: 42-bit UAT mapping/unmapping verified across USC base; roots 0x1001a68c000/0x1001a4f4000
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: borrowed-root teardown preserved existing mappings
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: cold ASC control=0x0 status=0x6a
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: GPU ID=0x0a021100 revision=0x11
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: attached firmware root 0x103fff78000
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: Linux-built root/main descriptors mapped at 0xfffffc2000100000; not yet published
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: published Linux-built initialization graph
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: firmware accepted initialization graph
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: opening control registration retired; cursors (3, 3, 3)
+    k: Sep 13 17:00:01 gravity kernel: asahi_m4 302600000.gpu: G16: barrier channel retired; two items consumed
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: failed Event kind=4 cursor=203 flights=1
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x0=0x0000000000000004
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x8=0xffffffff00000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x10=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x18=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x20=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x28=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x30=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x38=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: Event +0x40=0x0000000000000000
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: pending Work=0xfffffc22005d0000 context=1 age_ms=0 render=false
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: stage=0 event=34 stamp=0xfffffc2200741040 actual=0x0 expected=0x100 pointers=0xfffffc2200740000 read=0 done=1 target=1
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4 302600000.gpu: G16: firmware event service failed: EIO
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4: G16: firmware retirement failed: EIO
+    k: Dec 10 13:14:02 gravity kernel: asahi_m4: G16: submission pipeline failed: EIO, 1 jobs, 1 issued
+STOPPED at 'baseline' — GPU is probably wedged now; reboot before the next run.
