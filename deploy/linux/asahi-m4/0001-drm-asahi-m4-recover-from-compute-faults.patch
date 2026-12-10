@@ -1,3 +1,14 @@
+From 7ec54c3126d7f664ed2c97d32befc7aba2e8c363 Mon Sep 17 00:00:00 2001
+From: Aksh Parekh <parekh.aksh.c@gmail.com>
+Date: Thu, 10 Dec 2026 13:26:57 -0800
+Subject: [PATCH 1/2] drm/asahi: m4: recover from compute Fault/Timeout events
+ instead of poisoning the device
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/asahi/g16_runtime.rs | 127 ++++++++++++++++++++++++++-
+ 1 file changed, 125 insertions(+), 2 deletions(-)
+
 diff --git a/drivers/gpu/drm/asahi/g16_runtime.rs b/drivers/gpu/drm/asahi/g16_runtime.rs
 index 9d818e2a4..b44d64561 100644
 --- a/drivers/gpu/drm/asahi/g16_runtime.rs
@@ -217,3 +228,84 @@ index 9d818e2a4..b44d64561 100644
              },
              GFP_KERNEL,
          )?;
+-- 
+2.55.0
+
+
+From d00a2fce14d7bbdd53258f735777e3e269c1742b Mon Sep 17 00:00:00 2001
+From: Aksh Parekh <parekh.aksh.c@gmail.com>
+Date: Thu, 10 Dec 2026 13:38:16 -0800
+Subject: [PATCH 2/2] drm/asahi: m4: don't treat a pump wait timeout as fatal;
+ log status baseline
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/asahi/g16.rs         |  9 +++++++++
+ drivers/gpu/drm/asahi/g16_drm.rs     | 11 +++++++++--
+ drivers/gpu/drm/asahi/g16_runtime.rs |  6 +++++-
+ 3 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16.rs b/drivers/gpu/drm/asahi/g16.rs
+index 46a7b78cf..3e755af31 100644
+--- a/drivers/gpu/drm/asahi/g16.rs
++++ b/drivers/gpu/drm/asahi/g16.rs
+@@ -943,6 +943,15 @@ fn publish(&mut self, pdev: &platform::Device<Core>) -> Result {
+                 == 1
+             {
+                 dev_info!(dev, "G16: firmware accepted initialization graph\n");
++                // Baseline for the fault-time dump (halt/resume field hunting).
++                let p = crate::g16_fw::RootPointers::bootstrap();
++                for (name, va, len) in [("status_a", p.status_a, 0x40u64), ("status_b", p.status_b, 0x80)] {
++                    for off in (0..len).step_by(16) {
++                        let w = |o: u64| firmware_space.read_u32(va + off + o).unwrap_or(0xdead_dead);
++                        dev_info!(dev, "G16: init {} +{:#04x}: {:08x} {:08x} {:08x} {:08x}\n",
++                                  name, off, w(0), w(4), w(8), w(12));
++                    }
++                }
+                 return Ok(());
+             }
+             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+diff --git a/drivers/gpu/drm/asahi/g16_drm.rs b/drivers/gpu/drm/asahi/g16_drm.rs
+index 22a864dcb..6dc10b940 100644
+--- a/drivers/gpu/drm/asahi/g16_drm.rs
++++ b/drivers/gpu/drm/asahi/g16_drm.rs
+@@ -1204,10 +1204,17 @@ fn run(this: Arc<Self>) {
+             drop(runtime);
+             drop(engine);
+             if !result.unwrap_or(false) {
+-                wake_result = this.device.notifications.wait(
++                // A wait timeout only means "service now": retire() owns the
++                // watchdog and fails the device if real work stopped progressing.
++                // Treating the timeout itself as fatal killed the device even
++                // while a faulted Work was being cleaned up.
++                wake_result = match this.device.notifications.wait(
+                     generation.expect("checked before servicing jobs"),
+                     timeout_ms,
+-                );
++                ) {
++                    Err(ETIMEDOUT) => Ok(()),
++                    other => other,
++                };
+             }
+         }
+     }
+diff --git a/drivers/gpu/drm/asahi/g16_runtime.rs b/drivers/gpu/drm/asahi/g16_runtime.rs
+index b44d64561..0e347fec5 100644
+--- a/drivers/gpu/drm/asahi/g16_runtime.rs
++++ b/drivers/gpu/drm/asahi/g16_runtime.rs
+@@ -901,7 +901,11 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+     pub(crate) fn watchdog_remaining_ms(&self) -> u32 {
+         self.flights
+             .iter()
+-            .map(|flight| (10000 - flight.started.elapsed().as_millis()).clamp(1, 10000) as u32)
++            .map(|flight| match flight.fault {
++                // Wake for the abandon deadline in retire().
++                Some(t) => (1000 - t.elapsed().as_millis()).clamp(1, 1000) as u32,
++                None => (10000 - flight.started.elapsed().as_millis()).clamp(1, 10000) as u32,
++            })
+             .min()
+             .unwrap_or(10000)
+     }
+-- 
+2.55.0
+

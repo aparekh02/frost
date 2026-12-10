@@ -21,7 +21,19 @@ MMU fault registers and has no firmware halt/resume.
 - Faulted Works complete with an EIO fence. If firmware never finishes one, after 1 s
   it is abandoned: its queue is quarantined (ENODEV) and its Work/scratch memory is
   leaked rather than reused.
-- The watchdog skips Works that are already faulted.
+- The watchdog skips Works that are already faulted, and the pump wakes at the
+  1 s abandon deadline. A pump wait timeout is no longer fatal by itself (it killed
+  the device 10 s after the first handled fault); retire()'s watchdog decides.
+- Logs the firmware status blocks at init as a baseline for the fault-time dump.
+
+## First hardware result (2026-12-10)
+
+The vk-probe baseline faulted with `info=0x804c03a011`, i.e. unit 0xd0 = gCDM_CS (the
+compute data master fetching its command stream), reason Unmapped, at VA ~0x2ffff80000
+(addr_reg 0xbfffe000 << 6). Mesa's kernel VA range is [0x10e0000000, 0x1100000000) and
+the USC heap starts at 0x10000000000; neither contains that address. Next step: run
+`tools/asahi-trace` (an LD_PRELOAD that logs VM_BIND and the compute `cdm` range)
+together with the fault on a healthy GPU, and compare the two addresses.
 
 The patch does not touch the cold-ASC requirement in probe, so the module cannot be
 swapped live: boot sets ASC control bit 0x10, unbind only puts RTKit to sleep, and
