@@ -1,7 +1,7 @@
 From 7ec54c3126d7f664ed2c97d32befc7aba2e8c363 Mon Sep 17 00:00:00 2001
 From: Aksh Parekh <parekh.aksh.c@gmail.com>
 Date: Thu, 10 Dec 2026 13:26:57 -0800
-Subject: [PATCH 1/2] drm/asahi: m4: recover from compute Fault/Timeout events
+Subject: [PATCH 1/3] drm/asahi: m4: recover from compute Fault/Timeout events
  instead of poisoning the device
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -235,7 +235,7 @@ index 9d818e2a4..b44d64561 100644
 From d00a2fce14d7bbdd53258f735777e3e269c1742b Mon Sep 17 00:00:00 2001
 From: Aksh Parekh <parekh.aksh.c@gmail.com>
 Date: Thu, 10 Dec 2026 13:38:16 -0800
-Subject: [PATCH 2/2] drm/asahi: m4: don't treat a pump wait timeout as fatal;
+Subject: [PATCH 2/3] drm/asahi: m4: don't treat a pump wait timeout as fatal;
  log status baseline
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -306,6 +306,117 @@ index b44d64561..0e347fec5 100644
              .min()
              .unwrap_or(10000)
      }
+-- 
+2.55.0
+
+
+From 81fda02c1151badeec2aa7440d8af7962488f5c6 Mon Sep 17 00:00:00 2001
+From: Aksh Parekh <parekh.aksh.c@gmail.com>
+Date: Thu, 10 Dec 2026 13:52:05 -0800
+Subject: [PATCH 3/3] drm/asahi: m4: abandon faulted Works by age, fault their
+ queue successors, fall back when the event slot matches nothing
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/asahi/g16_runtime.rs | 69 ++++++++++++++++------------
+ 1 file changed, 40 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16_runtime.rs b/drivers/gpu/drm/asahi/g16_runtime.rs
+index 0e347fec5..1c6bb187c 100644
+--- a/drivers/gpu/drm/asahi/g16_runtime.rs
++++ b/drivers/gpu/drm/asahi/g16_runtime.rs
+@@ -635,9 +635,14 @@ fn report_fault_state(&self) {
+     fn mark_faulted(&mut self, slot: i32) {
+         let now = Instant::now();
+         let any_compute = self.flights.iter().any(|f| f.render.is_none());
++        let named = slot >= 0
++            && self
++                .flights
++                .iter()
++                .any(|f| f.stamps.iter().flatten().any(|s| s.event == slot as u32));
+         let mut marked = 0;
+         for flight in self.flights.iter_mut() {
+-            let hit = if slot >= 0 {
++            let hit = if named {
+                 flight.stamps.iter().flatten().any(|s| s.event == slot as u32)
+             } else {
+                 !any_compute || flight.render.is_none()
+@@ -759,34 +764,6 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+             );
+         })?;
+         let config = g16_fw::MainConfig::bootstrap(g16_fw::BUNDLE_ADDRESS);
+-        // A faulted Work the firmware has not finished within this window is
+-        // abandoned: its fence fails, its queue is quarantined, and its Work
+-        // and scratch are leaked (firmware may still reference them).
+-        if let Some(index) = self
+-            .flights
+-            .iter()
+-            .position(|f| f.fault.is_some_and(|t| t.elapsed().as_millis() >= 1000) && !self.stamps_done(f).unwrap_or(false))
+-        {
+-            let flight = self.flights.remove(index).map_err(|_| EIO)?;
+-            dev_err!(self.dev.as_ref(), "G16: abandoning faulted Work {:#x} context {} (render={})\n",
+-                     flight.id, flight.context, flight.render.is_some());
+-            if let Some(render) = &flight.render {
+-                if let Some(pool) = self.tvb_pools.iter_mut().find(|p| p.root == render.root) {
+-                    pool.release_scene(render.scene);
+-                }
+-            }
+-            let mut owner = flight.owner.lock();
+-            owner.dead = true;
+-            owner.pending -= 1;
+-            if owner.pending == 0 {
+-                owner.events = None;
+-            }
+-            drop(owner);
+-            self.context_users[flight.context as usize] -= 1;
+-            let id = flight.id;
+-            core::mem::forget(flight.scratch);
+-            return Ok(Some((id, Err(EIO))));
+-        }
+         for index in 0..self.flights.len() {
+             let flight = &self.flights[index];
+             if !self.stamps_done(flight)? {
+@@ -879,6 +856,40 @@ pub(crate) fn retire(&mut self) -> Result<Option<(u64, Result)>> {
+                 },
+             )));
+         }
++        // A faulted Work that did not retire normally (above) within this
++        // window is abandoned: its fence fails, its queue is quarantined, and its
++        // Work and scratch are leaked (firmware may still reference them).
++        if let Some(index) = self
++            .flights
++            .iter()
++            .position(|f| f.fault.is_some_and(|t| t.elapsed().as_millis() >= 1000))
++        {
++            let flight = self.flights.remove(index).map_err(|_| EIO)?;
++            let now = Instant::now();
++            for other in self.flights.iter_mut() {
++                if other.fault.is_none() && Arc::ptr_eq(&other.owner, &flight.owner) {
++                    other.fault = Some(now);
++                }
++            }
++            dev_err!(self.dev.as_ref(), "G16: abandoning faulted Work {:#x} context {} (render={})\n",
++                     flight.id, flight.context, flight.render.is_some());
++            if let Some(render) = &flight.render {
++                if let Some(pool) = self.tvb_pools.iter_mut().find(|p| p.root == render.root) {
++                    pool.release_scene(render.scene);
++                }
++            }
++            let mut owner = flight.owner.lock();
++            owner.dead = true;
++            owner.pending -= 1;
++            if owner.pending == 0 {
++                owner.events = None;
++            }
++            drop(owner);
++            self.context_users[flight.context as usize] -= 1;
++            let id = flight.id;
++            core::mem::forget(flight.scratch);
++            return Ok(Some((id, Err(EIO))));
++        }
+         if let Some(flight) = self
+             .flights
+             .iter()
 -- 
 2.55.0
 
