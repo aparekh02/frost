@@ -6,9 +6,16 @@ edition.workspace = true
 [dependencies]
 fb-core.workspace = true
 anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSString", "NSError"] }
 objc2-metal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash.workspace = true
+naga.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

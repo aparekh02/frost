@@ -12,6 +12,12 @@ pub const ENV_ARENA_FD: &str = "FROST_ARENA_FD";
 pub const ENV_CAPSULE: &str = "FROST_CAPSULE";
 pub const ENV_ROOT: &str = "FROST_ROOT";
 pub const ENV_BELL_FD: &str = "FROST_BELL_FD";
+/// Linux: the arena's GPU data region (a dma-buf exported by the broker's Vulkan device),
+/// mapped right after the control part (`FROST_ARENA_FD`: header + rings, a memfd page).
+pub const ENV_ARENA_DATA_FD: &str = "FROST_ARENA_DATA_FD";
+/// Linux: socketpair over which a sandboxed capsule asks its broker for real-time
+/// scheduling (the broker reaches rtkit; the capsule can't reach D-Bus).
+pub const ENV_SCHED_FD: &str = "FROST_SCHED_FD";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -36,6 +42,21 @@ pub enum ToCapsule {
     KernelRegistered { name: String, id: u32 },
     /// `throttled` is in milliseconds.
     Stats { jobs: u64, gpu_ns: u64, throttled: u64, footprint: u64 },
+    Error { msg: String },
+}
+
+/// Requests on the scheduling channel (`FROST_SCHED_FD`, Linux).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SchedReq {
+    /// Make thread `tid` (a thread of the requesting capsule) real-time.
+    Realtime { tid: i32, period_ns: u64, computation_ns: u64, constraint_ns: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SchedResp {
+    Ok { policy: String },
     Error { msg: String },
 }
 

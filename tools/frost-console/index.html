@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frost Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #07020f; --bg2: #12052a; --panel: rgba(18, 6, 40, .78); --line: rgba(0, 240, 255, .28);
+  --cyan: #00f0ff; --magenta: #ff2bd6; --yellow: #ffe600; --lime: #39ff14; --orange: #ff7a18; --violet: #9d4dff;
+  --text: #ece6ff; --dim: #9389bd; --faint: #4b4170;
+  --display: "Orbitron", "Eurostile", "Arial Black", system-ui, sans-serif;
+  --mono: "Share Tech Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: radial-gradient(1200px 600px at 50% -10%, #3a0a5e 0%, transparent 60%), linear-gradient(180deg, var(--bg2), var(--bg) 55%);
+  color: var(--text); font-family: var(--mono); font-size: 14px; min-height: 100vh; overflow-x: hidden;
+}
+/* synthwave floor + scanlines */
+.floor { position: fixed; left: -50%; right: -50%; bottom: -10vh; height: 55vh; z-index: -2; pointer-events: none;
+  background-image: linear-gradient(var(--magenta) 1.5px, transparent 1.5px), linear-gradient(90deg, var(--magenta) 1.5px, transparent 1.5px);
+  background-size: 60px 60px; transform: perspective(380px) rotateX(62deg); transform-origin: top; opacity: .28;
+  mask-image: linear-gradient(to bottom, transparent, #000 35%); -webkit-mask-image: linear-gradient(to bottom, transparent, #000 35%);
+  animation: floor 3s linear infinite; }
+@keyframes floor { to { background-position: 0 60px, 0 0; } }
+.sun { position: fixed; z-index: -3; width: 46vmin; height: 46vmin; left: 50%; bottom: 30vh; transform: translateX(-50%); border-radius: 50%; pointer-events: none;
+  background: linear-gradient(180deg, var(--yellow), var(--orange) 45%, var(--magenta)); opacity: .22; filter: blur(.5px);
+  mask-image: repeating-linear-gradient(180deg, #000 0 14px, transparent 14px 20px); -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 14px, transparent 14px 20px); }
+body::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 50;
+  background: repeating-linear-gradient(0deg, rgba(0,0,0,.18) 0 1px, transparent 1px 3px); mix-blend-mode: multiply; }
+
+.wrap { max-width: 1320px; margin: 0 auto; padding: 22px 16px 60px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; justify-content: space-between; margin-bottom: 22px; }
+.brand { display: flex; align-items: center; gap: 14px; }
+.brand svg { width: 52px; height: 52px; filter: drop-shadow(0 0 8px var(--cyan)); }
+.brand h1 { font-family: var(--display); font-weight: 900; font-size: clamp(19px, 5.6vw, 44px); margin: 0; letter-spacing: .08em; line-height: 1;
+  background: linear-gradient(180deg, #fff 0%, var(--cyan) 45%, var(--magenta) 100%); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 0 10px rgba(0,240,255,.55)); }
+.brand h1 span { color: var(--magenta); -webkit-text-fill-color: var(--magenta); }
+.brand p { margin: 6px 0 0; color: var(--dim); letter-spacing: .32em; font-size: 11px; text-transform: uppercase; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border: 1px solid var(--line); background: rgba(0,0,0,.35);
+  font-size: 12px; letter-spacing: .08em; clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); }
+.chip b { color: var(--cyan); font-weight: normal; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 transparent; }
+.dot.on { background: var(--lime); box-shadow: 0 0 10px var(--lime); animation: pulse 1.6s ease-in-out infinite; }
+.dot.off { background: var(--magenta); box-shadow: 0 0 10px var(--magenta); }
+@keyframes pulse { 50% { opacity: .45; } }
+
+.grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
+.panel { position: relative; background: var(--panel); border: 1px solid var(--line); padding: 18px; backdrop-filter: blur(6px); min-width: 0;
+  box-shadow: 0 0 0 1px rgba(255,43,214,.08) inset, 0 0 32px rgba(0,240,255,.07); }
+.panel::before, .panel::after { content: ""; position: absolute; width: 18px; height: 18px; border: 2px solid var(--cyan); filter: drop-shadow(0 0 4px var(--cyan)); }
+.panel::before { top: -2px; left: -2px; border-right: 0; border-bottom: 0; }
+.panel::after { bottom: -2px; right: -2px; border-left: 0; border-top: 0; border-color: var(--magenta); filter: drop-shadow(0 0 4px var(--magenta)); }
+.c4 { grid-column: span 4; } .c5 { grid-column: span 5; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
+@media (max-width: 1020px) { .c4, .c5, .c7, .c8 { grid-column: span 12; } }
+.ph { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; }
+.ph svg { width: 22px; height: 22px; flex: none; }
+.ph h2 { font-family: var(--display); font-size: 15px; letter-spacing: .22em; margin: 0; text-transform: uppercase; }
+.ph .sp { flex: 1; }
+.ph .tag { font-size: 11px; color: var(--dim); letter-spacing: .14em; }
+.cy { color: var(--cyan); text-shadow: 0 0 8px rgba(0,240,255,.6); } .mg { color: var(--magenta); text-shadow: 0 0 8px rgba(255,43,214,.6); }
+.ye { color: var(--yellow); text-shadow: 0 0 8px rgba(255,230,0,.5); } .li { color: var(--lime); text-shadow: 0 0 8px rgba(57,255,20,.5); }
+.ic { stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 4px currentColor); }
+
+button, select { font-family: var(--display); font-weight: 700; letter-spacing: .14em; text-transform: uppercase; font-size: 12px; color: var(--bg); cursor: pointer;
+  border: 0; padding: 11px 18px; background: var(--cyan); box-shadow: 0 0 16px rgba(0,240,255,.55);
+  clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); transition: transform .08s, filter .15s; }
+button:hover { filter: brightness(1.2); } button:active { transform: translateY(1px); }
+button:disabled { opacity: .35; cursor: not-allowed; filter: grayscale(.6); }
+button.mg { background: var(--magenta); color: #fff; text-shadow: none; box-shadow: 0 0 16px rgba(255,43,214,.55); }
+button.ghost { background: transparent; color: var(--cyan); box-shadow: inset 0 0 0 1px var(--cyan); text-shadow: 0 0 6px var(--cyan); }
+button.sm { padding: 6px 10px; font-size: 10px; }
+select { background: rgba(0,0,0,.5); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); text-transform: none; font-family: var(--mono); letter-spacing: .02em; font-size: 13px; }
+:focus-visible { outline: 2px solid var(--yellow); outline-offset: 3px; }
+
+/* device */
+.gpu-name { font-family: var(--display); font-weight: 900; font-size: 24px; letter-spacing: .04em; margin: 0 0 4px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin-top: 14px; font-size: 13px; }
+.kv dt { color: var(--dim); text-transform: uppercase; letter-spacing: .1em; font-size: 11px; padding-top: 2px; }
+.kv dd { margin: 0; overflow-wrap: anywhere; }
+.gauge { display: flex; align-items: center; gap: 16px; margin-top: 16px; }
+.gauge svg { width: 96px; height: 96px; flex: none; }
+.warn { margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--magenta); background: rgba(255,43,214,.08); color: #ffd0f4; font-size: 12px; }
+
+/* self-test */
+.stages { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; margin: 4px 0 14px; }
+.stage { border: 1px solid var(--faint); padding: 12px 10px; text-align: center; background: rgba(0,0,0,.3); transition: all .2s; position: relative; }
+.stage svg { width: 28px; height: 28px; display: block; margin: 0 auto 8px; color: var(--faint); }
+.stage .n { font-family: var(--display); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; }
+.stage .t { font-size: 11px; color: var(--dim); margin-top: 4px; min-height: 14px; }
+.stage.run { border-color: var(--yellow); box-shadow: 0 0 18px rgba(255,230,0,.35); animation: pulse 1s infinite; }
+.stage.run svg { color: var(--yellow); }
+.stage.ok { border-color: var(--lime); box-shadow: 0 0 14px rgba(57,255,20,.25) inset; } .stage.ok svg { color: var(--lime); }
+.stage.fail { border-color: var(--magenta); box-shadow: 0 0 18px rgba(255,43,214,.4); } .stage.fail svg { color: var(--magenta); }
+.verdict { font-family: var(--display); font-size: 13px; letter-spacing: .14em; margin-left: 12px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+/* lab */
+.jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.job { all: unset; cursor: pointer; border: 1px solid var(--line); padding: 14px 12px; background: linear-gradient(135deg, rgba(0,240,255,.07), rgba(255,43,214,.07));
+  display: flex; flex-direction: column; gap: 8px; transition: all .15s; }
+.job:hover { border-color: var(--cyan); box-shadow: 0 0 18px rgba(0,240,255,.3); transform: translateY(-2px); }
+.job:focus-visible { outline: 2px solid var(--yellow); }
+.job svg { width: 26px; height: 26px; }
+.job b { font-family: var(--display); font-size: 12px; letter-spacing: .14em; }
+.job small { color: var(--dim); font-size: 11px; }
+.job.busy { opacity: .4; pointer-events: none; }
+.term { background: #030008; border: 1px solid var(--faint); padding: 12px 14px; height: 300px; overflow: auto; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.term .ok { color: var(--lime); } .term .bad { color: var(--magenta); } .term .hd { color: var(--yellow); } .term .mt { color: var(--dim); }
+.term .cur::after { content: "█"; color: var(--cyan); animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.suites { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.suite { padding: 5px 10px; font-size: 11px; letter-spacing: .1em; border: 1px solid var(--faint); text-transform: uppercase; }
+.suite.ok { border-color: var(--lime); color: var(--lime); } .suite.fail { border-color: var(--magenta); color: var(--magenta); } .suite.run { border-color: var(--yellow); color: var(--yellow); }
+
+/* capsules */
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { text-align: left; font-family: var(--display); font-size: 10px; letter-spacing: .16em; color: var(--dim); font-weight: 500; padding: 8px 8px; border-bottom: 1px solid var(--line); text-transform: uppercase; }
+td { padding: 9px 8px; border-bottom: 1px solid rgba(75,65,112,.45); vertical-align: middle; }
+.tbl { overflow-x: auto; }
+.bar { width: 110px; height: 8px; background: rgba(255,255,255,.08); position: relative; }
+.bar i { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--cyan), var(--magenta)); box-shadow: 0 0 8px var(--cyan); }
+.bar s { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--yellow); }
+.empty { color: var(--dim); text-align: center; padding: 28px 0; }
+.empty svg { width: 44px; height: 44px; display: block; margin: 0 auto 10px; color: var(--faint); }
+.launch { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
+.launch select { flex: 1; min-width: 200px; }
+
+.log { height: 260px; overflow: auto; font-size: 11.5px; line-height: 1.55; background: #030008; border: 1px solid var(--faint); padding: 10px 12px; }
+.log div { white-space: pre-wrap; word-break: break-all; color: #b9b0de; }
+.log div.err { color: var(--magenta); }
+label.tg { display: inline-flex; gap: 6px; align-items: center; color: var(--dim); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; cursor: pointer; }
+footer { margin-top: 26px; text-align: center; color: var(--faint); font-size: 11px; letter-spacing: .3em; text-transform: uppercase; }
+.toast { position: fixed; right: 16px; bottom: 16px; max-width: min(420px, calc(100vw - 32px)); padding: 12px 16px; background: #12052a; border: 1px solid var(--magenta);
+  box-shadow: 0 0 20px rgba(255,43,214,.4); z-index: 60; transform: translateY(150%); transition: transform .25s; }
+.toast.show { transform: none; }
+@media (max-width: 600px) { .ph .tag { display: none; } .brand svg { width: 38px; height: 38px; } .jobs { grid-template-columns: repeat(2, 1fr); } .panel .stats { grid-template-columns: repeat(2, 1fr); } }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 18px; }
+.stat { border-top: 2px solid var(--violet); padding: 10px 2px 0; }
+.stat .v { font-family: var(--display); font-weight: 700; font-size: 20px; margin-top: 4px; }
+.stat .tag { font-size: 10px; letter-spacing: .14em; color: var(--dim); text-transform: uppercase; }
+@media (prefers-reduced-motion: reduce) { .floor, .dot.on, .stage.run, .term .cur::after { animation: none; } }
+</style>
+</head>
+<body>
+<div class="sun"></div><div class="floor"></div>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-frost" viewBox="0 0 48 48"><g class="ic"><path d="M24 4v40M6.7 14l34.6 20M6.7 34l34.6-20"/><path d="M19 7l5 5 5-5M19 41l5-5 5 5M6 20l7-2-2-7M42 28l-7 2 2 7M6 28l7 2-2 7M42 20l-7-2 2-7"/><polygon points="24,17 30,20.5 30,27.5 24,31 18,27.5 18,20.5"/></g></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><g class="ic"><rect x="6" y="6" width="12" height="12" rx="1"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></g></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><g class="ic"><path d="M2 12h4l2.5-6 4 13 3-9 2 2H22"/></g></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><g class="ic"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></g></symbol>
+  <symbol id="i-cube" viewBox="0 0 24 24"><g class="ic"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></g></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><g class="ic"><rect x="2" y="4" width="20" height="16" rx="1"/><path d="m6 9 3 3-3 3M12 15h6"/></g></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><g class="ic"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></g></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><g class="ic"><path d="M12 5v14M5 12h14"/></g></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><g class="ic"><path d="M6 6l12 12M18 6 6 18"/></g></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><g class="ic"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></g></symbol>
+  <symbol id="i-atom" viewBox="0 0 24 24"><g class="ic"><circle cx="12" cy="12" r="1.6"/><ellipse cx="12" cy="12" rx="10" ry="4"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)"/></g></symbol>
+  <symbol id="i-flask" viewBox="0 0 24 24"><g class="ic"><path d="M9 2h6M10 2v6L4 19a2 2 0 0 0 1.8 3h12.4A2 2 0 0 0 20 19L14 8V2"/><path d="M7 15h10"/></g></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><g class="ic"><path d="M12 3v18M5 21h14M4 7h16"/><path d="m4 7-3 7a3 3 0 0 0 6 0zM20 7l-3 7a3 3 0 0 0 6 0z"/></g></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><g class="ic"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></g></symbol>
+  <symbol id="i-plus-sq" viewBox="0 0 24 24"><g class="ic"><rect x="3" y="3" width="18" height="18"/><path d="M12 8v8M8 12h8"/></g></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><g class="ic"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/></g></symbol>
+  <symbol id="i-matrix" viewBox="0 0 24 24"><g class="ic"><path d="M6 3H3v18h3M18 3h3v18h-3"/><path d="M8 8h2M14 8h2M8 12h2M14 12h2M8 16h2M14 16h2"/></g></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><g class="ic"><path d="m8 6-6 6 6 6M16 6l6 6-6 6M14 3l-4 18"/></g></symbol>
+  <symbol id="i-tri" viewBox="0 0 24 24"><g class="ic"><path d="M12 3 22 20H2z"/></g></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><g class="ic"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><g class="ic"><path d="M7 4v16l13-8z"/></g></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><g class="ic"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></g></symbol>
+</svg>
+
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg class="cy"><use href="#i-frost"/></svg>
+      <div><h1>FROST<span>//</span>CONSOLE</h1><p id="sub">GPU broker · capsules · CUDA lab</p></div>
+    </div>
+    <div class="chips">
+      <span class="chip"><span class="dot" id="d-gpu"></span>GPU <b id="c-gpu">…</b></span>
+      <span class="chip">KERNEL <b id="c-kernel">…</b></span>
+      <span class="chip">DRIVER <b id="c-driver">…</b></span>
+      <span class="chip"><span class="dot" id="d-daemon"></span>DAEMON <b id="c-daemon">…</b></span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="panel c4" aria-labelledby="h-dev">
+      <div class="ph"><svg class="cy"><use href="#i-chip"/></svg><h2 id="h-dev">Device</h2><span class="sp"></span>
+        <button class="ghost sm" onclick="loadSystem(true)" aria-label="Refresh device info"><svg width="12" height="12" style="vertical-align:-2px"><use href="#i-refresh"/></svg></button></div>
+      <p class="gpu-name cy" id="gpu-name">Scanning…</p>
+      <div class="ph" style="margin:0"><span class="tag" id="gpu-type"></span></div>
+      <div class="gauge">
+        <svg viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="40" stroke="rgba(255,255,255,.08)" stroke-width="9" fill="none"/>
+          <circle id="g-arc" cx="50" cy="50" r="40" stroke="url(#gg)" stroke-width="9" fill="none" stroke-dasharray="0 252" stroke-linecap="butt" transform="rotate(-90 50 50)" style="filter:drop-shadow(0 0 5px #00f0ff)"/>
+          <defs><linearGradient id="gg"><stop offset="0" stop-color="#00f0ff"/><stop offset="1" stop-color="#ff2bd6"/></linearGradient></defs>
+          <text x="50" y="48" text-anchor="middle" fill="#ece6ff" font-family="Orbitron, sans-serif" font-size="15" font-weight="700" id="g-val">—</text>
+          <text x="50" y="63" text-anchor="middle" fill="#9389bd" font-family="Share Tech Mono, monospace" font-size="8">GiB WORKING SET</text>
+        </svg>
+        <div><div class="tag">UNIFIED MEMORY</div><div class="ye" id="g-um" style="font-family:var(--display);font-size:18px;margin-top:4px">—</div>
+          <div class="tag" style="margin-top:10px">CPU CORES</div><div id="g-cpu" style="margin-top:4px">—</div></div>
+      </div>
+      <dl class="kv" id="kv"></dl>
+      <div id="dev-warn"></div>
+    </section>
+
+    <section class="panel c8" aria-labelledby="h-st">
+      <div class="ph"><svg class="li"><use href="#i-pulse"/></svg><h2 id="h-st">GPU Self-Test</h2><span class="sp"></span><span class="tag">each stage isolated · 15 s watchdog</span></div>
+      <div class="stages" id="stages"></div>
+      <div class="row"><button id="b-st" onclick="runSelftest()"><svg width="12" height="12" style="vertical-align:-1px;margin-right:6px"><use href="#i-play"/></svg>Run self-test</button><span class="verdict" id="st-verdict"></span></div>
+      <div class="stats">
+        <div class="stat"><div class="tag">Stages passed</div><div class="v cy" id="x-pass">—</div></div>
+        <div class="stat"><div class="tag">GPU dispatch</div><div class="v ye" id="x-disp">—</div></div>
+        <div class="stat"><div class="tag">Total time</div><div class="v mg" id="x-time">—</div></div>
+        <div class="stat"><div class="tag">Last run</div><div class="v li" id="x-when">never</div></div>
+      </div>
+    </section>
+
+    <section class="panel c7" aria-labelledby="h-lab">
+      <div class="ph"><svg class="ye"><use href="#i-bolt"/></svg><h2 id="h-lab">CUDA Lab</h2><span class="sp"></span><span class="tag">fb-cuda · CUDA-C on the M4</span></div>
+      <div class="jobs" id="jobs"></div>
+      <div class="suites" id="suites"></div>
+      <div class="term" id="term" role="log" aria-live="polite"><span class="mt">// pick a job. output streams here.</span><span class="cur"></span></div>
+    </section>
+
+    <section class="panel c5" aria-labelledby="h-cap">
+      <div class="ph"><svg class="mg"><use href="#i-cube"/></svg><h2 id="h-cap">Capsules</h2><span class="sp"></span>
+        <button class="sm" id="b-daemon" onclick="toggleDaemon()"><svg width="11" height="11" style="vertical-align:-1px;margin-right:5px"><use href="#i-power"/></svg><span>Start</span></button></div>
+      <div class="launch"><select id="cap-sel" aria-label="Capsule manifest"></select><button class="mg" id="b-launch" onclick="launch()"><svg width="11" height="11" style="vertical-align:-1px;margin-right:5px"><use href="#i-plus"/></svg>Launch</button></div>
+      <div class="tbl"><table><thead><tr><th>Capsule</th><th>State</th><th>Jobs</th><th>GPU share</th><th>Arena</th><th></th></tr></thead><tbody id="ps"></tbody></table></div>
+    </section>
+
+    <section class="panel c12" aria-labelledby="h-log">
+      <div class="ph"><svg class="cy"><use href="#i-term"/></svg><h2 id="h-log">Kernel · GPU driver log</h2><span class="sp"></span>
+        <label class="tg"><input type="checkbox" id="errs" onchange="renderLog()"> errors only</label>
+        <button class="ghost sm" onclick="loadLog()">Refresh</button></div>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+  <footer>frost bridge · apple m4 · local only</footer>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+const T = new URLSearchParams(location.search).get("t") || "";
+const api = (p, opt = {}) => fetch(p, { ...opt, headers: { "X-Frost-Token": T, "Content-Type": "application/json", ...(opt.headers || {}) } })
+  .then(r => r.json().then(j => (r.ok ? j : Promise.reject(j))));
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function toast(msg, bad) { const t = $("toast"); t.textContent = msg; t.style.borderColor = bad ? "var(--magenta)" : "var(--cyan)"; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 4200); }
+
+if (!T) document.body.insertAdjacentHTML("afterbegin", '<div class="warn" style="margin:16px">Missing access token. Open the URL printed by console.py (it ends in ?t=…).</div>');
+
+/* ---------- system ---------- */
+let sys = null;
+async function loadSystem(force) {
+  try {
+    sys = await api("/api/system" + (force ? "?r=" + Date.now() : ""));
+  } catch (e) { $("gpu-name").textContent = "Console offline"; return; }
+  const vk = (sys.vulkan || []).find(d => !/llvmpipe|cpu/i.test(d.deviceType + d.deviceName)) || (sys.vulkan || [])[0] || {};
+  const info = sys.info || {};
+  const soft = /llvmpipe|software/i.test((info.gpu || "") + (info.WARNING || ""));
+  $("gpu-name").textContent = info.gpu || vk.deviceName || "No GPU";
+  $("gpu-type").textContent = (info.backend || "") + (vk.apiVersion ? " · VULKAN " + vk.apiVersion : "");
+  $("c-gpu").textContent = soft ? "SOFTWARE" : (vk.deviceName ? vk.deviceName.replace(/\s*\(.*\)/, "") : "—");
+  $("d-gpu").className = "dot " + (sys.frostd_ok && !soft ? "on" : "off");
+  $("c-kernel").textContent = sys.kernel.replace(/\.gravity.*/, "");
+  $("c-driver").textContent = (vk.driverName || "—") + " · " + (sys.kmod || "");
+  const up = sys.daemon === "active";
+  $("d-daemon").className = "dot " + (up ? "on" : "off");
+  $("c-daemon").textContent = up ? "ONLINE" : sys.daemon.toUpperCase();
+  $("b-daemon").querySelector("span").textContent = up ? "Stop" : "Start";
+  $("b-daemon").className = "sm " + (up ? "mg" : "");
+  const ws = parseFloat(info["working set"]) / 1024;
+  if (ws) { $("g-val").textContent = ws.toFixed(1); $("g-arc").setAttribute("stroke-dasharray", `${Math.min(1, ws / 32) * 251} 252`); }
+  $("g-um").textContent = info["unified memory"] === "true" ? "YES · ZERO-COPY" : (info["unified memory"] || "—").toUpperCase();
+  $("g-cpu").textContent = info.cpu || "—";
+  const rows = [["Mesa", sys.mesa], ["Driver", vk.driverInfo], ["Page size", info["page size"]], ["Real-time", info["real-time"]], ["Kernels", (info.kernels || "").replace(/[\[\]"]/g, "").split(",").length + " built-in"]];
+  $("kv").innerHTML = rows.filter(r => r[1]).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  $("dev-warn").innerHTML = soft ? '<div class="warn">frostd picked a software Vulkan device: no GPU acceleration.</div>' : (!sys.frostd_ok ? '<div class="warn">frostd info failed — is frostd built and installed?</div>' : "");
+}
+
+/* ---------- self-test ---------- */
+const STAGES = [["init", "i-power", "Device"], ["noop", "i-clock", "Dispatch"], ["vadd", "i-plus-sq", "Vector add"], ["gemv", "i-matrix", "Shared mem"],
+  ["sha256", "i-hash", "Integer"], ["custom", "i-code", "JIT kernel"], ["render", "i-tri", "Raster"], ["timestamps", "i-clock", "Timers"]];
+function drawStages() {
+  $("stages").innerHTML = STAGES.map(([n, ic, d]) => `<div class="stage" id="s-${n}"><svg><use href="#${ic}"/></svg><div class="n">${n}</div><div class="t" title="${d}">${d}</div></div>`).join("");
+}
+function stream(url, on) {
+  return new Promise(res => {
+    const es = new EventSource(url + (url.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(T));
+    let done = false;
+    for (const k of ["line", "exit", "section"]) es.addEventListener(k, e => on(k, JSON.parse(e.data)));
+    es.addEventListener("done", e => { done = true; es.close(); res(JSON.parse(e.data)); });
+    es.onerror = () => { es.close(); if (!done) res({ rc: -1, err: "stream closed (another GPU job may be running)" }); };
+  });
+}
+async function runSelftest() {
+  drawStages(); $("b-st").disabled = true; setBusy(true);
+  $("st-verdict").innerHTML = '<span class="ye">RUNNING…</span>';
+  let i = 0, lastErr = "", passed = 0; const t0 = performance.now();
+  ["x-pass", "x-disp", "x-time"].forEach(id => $(id).textContent = "…");
+  const mark = (n, cls, t) => { const el = $("s-" + n); if (!el) return; el.className = "stage " + cls; if (t != null) el.querySelector(".t").textContent = t; };
+  mark(STAGES[0][0], "run");
+  const r = await stream("/api/selftest", (k, d) => {
+    if (k !== "line") return;
+    const m = d.match(/^\[\s*(ok|FAIL|HANG)\s*\]\s+(\S+)\s+(?:([\d.]+) ms)?\s*(.*)$/i);
+    if (m) {
+      const ok = m[1].toLowerCase() === "ok";
+      if (ok) passed++;
+      const ns = m[4].match(/gpu (\d+) ns/); if (ns) $("x-disp").textContent = (ns[1] / 1e3).toFixed(0) + " µs";
+      mark(m[2], ok ? "ok" : "fail", ok ? (m[3] ? m[3] + " ms" : "ok") : (m[1].toUpperCase() === "HANG" ? "HANG" : "FAIL"));
+      if (!ok) $("s-" + m[2]).title = lastErr || m[4];
+      i = STAGES.findIndex(s => s[0] === m[2]) + 1;
+      if (ok && STAGES[i]) mark(STAGES[i][0], "run");
+    } else if (/error:/.test(d)) lastErr = d.replace(/^frostd: error:\s*/, "");
+  });
+  document.querySelectorAll(".stage.run").forEach(e => { e.className = "stage"; });
+  $("x-pass").textContent = passed + "/" + STAGES.length;
+  if ($("x-disp").textContent === "…") $("x-disp").textContent = "—";
+  $("x-time").textContent = ((performance.now() - t0) / 1e3).toFixed(2) + " s";
+  $("x-when").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  $("st-verdict").innerHTML = r.rc === 0 ? '<span class="li">▲ ALL STAGES PASSED</span>' : `<span class="mg">▼ FAILED</span> <span class="tag">${esc(lastErr || r.err || "")}</span>`;
+  $("b-st").disabled = false; setBusy(false); loadLog();
+}
+
+/* ---------- lab ---------- */
+const JOBINFO = { saxpy: ["i-bolt", "y = a·x + y, 1M floats"], gemm_bench: ["i-grid", "tiled matrix multiply"], quantum_ghz: ["i-atom", "GHZ statevector sim"],
+  with_vs_without: ["i-scale", "GPU vs CPU timing"], "cuda-tests": ["i-flask", "all fb-cuda suites"], "vk-probe": ["i-eye", "minimal Vulkan dispatch"] };
+async function loadJobs() {
+  const j = await api("/api/jobs").catch(() => ({}));
+  $("jobs").innerHTML = Object.entries(j).map(([k, v]) => {
+    const [ic, sub] = JOBINFO[k] || ["i-bolt", v.kind];
+    return `<button class="job" data-job="${esc(k)}" onclick="runJob('${esc(k)}')"><svg class="${k === "cuda-tests" ? "li" : k.startsWith("quantum") ? "mg" : "cy"}"><use href="#${ic}"/></svg><b>${esc(v.label)}</b><small>${esc(sub)}</small></button>`;
+  }).join("") || '<div class="empty">No jobs found. Build with <code>deploy/linux/build.sh --release</code>.</div>';
+}
+function setBusy(b) { document.querySelectorAll(".job").forEach(e => e.classList.toggle("busy", b)); $("b-st").disabled = b; }
+async function runJob(k) {
+  const term = $("term"); term.innerHTML = ""; setBusy(true); $("suites").innerHTML = "";
+  const put = (txt, cls) => { const s = document.createElement("span"); if (cls) s.className = cls; s.textContent = txt + "\n"; term.appendChild(s); term.scrollTop = term.scrollHeight; };
+  const cur = document.createElement("span"); cur.className = "cur"; term.appendChild(cur);
+  const add = (t, c) => { term.removeChild(cur); put(t, c); term.appendChild(cur); };
+  add("> run " + k, "hd");
+  let suite = null, counts = {};
+  const r = await stream("/api/run?job=" + encodeURIComponent(k), (kind, d) => {
+    if (kind === "section") { suite = d; counts[d] = null; $("suites").insertAdjacentHTML("beforeend", `<span class="suite run" id="su-${esc(d)}">${esc(d)}</span>`); add("── " + d + " ──", "hd"); }
+    else if (kind === "line") {
+      const m = d.match(/test result: (ok|FAILED)\. (\d+) passed; (\d+) failed/);
+      if (m && suite) counts[suite] = { ok: m[1] === "ok" && +m[2] > 0, p: +m[2], f: +m[3] };
+      add(d, /PASS|\bok\b|passed/.test(d) && !/FAIL|panicked/.test(d) ? "ok" : /FAIL|panicked|error|mismatch/i.test(d) ? "bad" : /^(WARNING|MESA)/.test(d) ? "mt" : null);
+    } else if (kind === "exit") {
+      if (d.name) { const c = counts[d.name], el = $("su-" + d.name); if (el) { el.className = "suite " + (c && c.ok && d.rc === 0 ? "ok" : "fail"); el.textContent = d.name + (c ? ` ${c.p}✓ ${c.f}✗` : " ✗"); } }
+      add(`[exit ${d.rc} · ${d.ms} ms]`, d.rc === 0 ? "ok" : "bad");
+    }
+  });
+  add(r.rc === 0 ? "▲ done" : "▼ finished with errors" + (r.err ? " — " + r.err : ""), r.rc === 0 ? "ok" : "bad");
+  setBusy(false); loadLog();
+}
+
+/* ---------- capsules ---------- */
+async function loadCaps() {
+  const c = await api("/api/capsules").catch(() => []);
+  $("cap-sel").innerHTML = c.map(x => `<option value="${esc(x.file)}" ${x.built ? "" : "disabled"}>${x.danger ? "⚠ " : ""}${esc(x.name)}${x.arena_mb ? " · " + esc(x.arena_mb) + " MiB" : ""}${x.built ? "" : " (not built)"}</option>`).join("");
+}
+async function loadPs() {
+  const r = await api("/api/ps").catch(e => e);
+  const up = r && r.ok;
+  $("b-launch").disabled = !up;
+  if (!up) { $("ps").innerHTML = `<tr><td colspan="6"><div class="empty"><svg><use href="#i-cube"/></svg>Daemon offline. Press START to run frostd serve.</div></td></tr>`; return; }
+  const cs = r.capsules || [];
+  $("ps").innerHTML = cs.length ? cs.map(c => {
+    const st = c.alive ? '<span class="li">● UP</span>' : `<span class="mg">${c.killed_for ? "KILLED" : "EXIT " + (c.exit ?? "sig" + c.signal)}</span>`;
+    const pct = Math.min(100, c.gpu_pct || 0), cap = c.gpu_cap_pct ?? 100;
+    return `<tr><td><b class="cy">${esc(c.name)}</b><div class="tag">pid ${c.pid}</div></td><td>${st}${c.killed_for ? `<div class="tag">${esc(c.killed_for)}</div>` : ""}</td><td>${c.jobs}${c.rejected ? ` <span class="mg">/${c.rejected}✗</span>` : ""}</td>
+      <td><div class="bar" title="${pct.toFixed(0)}% now, cap ${cap.toFixed(0)}%"><i style="width:${pct}%"></i>${cap < 100 ? `<s style="left:${cap}%"></s>` : ""}</div><div class="tag">${pct.toFixed(0)}% · ${(c.gpu_ms || 0).toFixed(1)} ms</div></td>
+      <td>${(c.gpu_mem_mb || 0).toFixed(0)} MiB<div class="tag">peak ${(c.peak_footprint_mb || 0).toFixed(0)}</div></td>
+      <td>${c.alive ? `<button class="mg sm" onclick="kill('${esc(c.name)}')" aria-label="Kill ${esc(c.name)}"><svg width="10" height="10"><use href="#i-x"/></svg></button>` : ""}</td></tr>`;
+  }).join("") : `<tr><td colspan="6"><div class="empty"><svg><use href="#i-cube"/></svg>No capsules yet. Pick a manifest and LAUNCH.</div></td></tr>`;
+}
+async function launch() {
+  const f = $("cap-sel").value;
+  const r = await api("/api/launch", { method: "POST", body: JSON.stringify({ file: f }) }).catch(e => e);
+  toast(r.ok ? "Launched " + r.name : "Launch failed: " + (r.err || "?"), !r.ok); loadPs();
+}
+async function kill(n) { const r = await api("/api/kill", { method: "POST", body: JSON.stringify({ name: n }) }).catch(e => e); toast(r.ok ? "Killed " + n : "Kill failed", !r.ok); loadPs(); }
+async function toggleDaemon() {
+  const act = sys && sys.daemon === "active" ? "stop" : "start";
+  $("b-daemon").disabled = true;
+  const r = await api("/api/daemon", { method: "POST", body: JSON.stringify({ action: act }) }).catch(e => e);
+  toast(r.ok ? "frostd " + act + (act === "start" ? "ed" : "ped") : "systemctl " + act + " failed: " + (r.out || r.err || ""), !r.ok);
+  $("b-daemon").disabled = false; setTimeout(() => { loadSystem(); loadPs(); }, 800);
+}
+
+/* ---------- log ---------- */
+let logRows = [];
+async function loadLog() { logRows = await api("/api/klog").catch(() => []); renderLog(); }
+function renderLog() {
+  const only = $("errs").checked, el = $("log");
+  const rows = logRows.filter(r => !only || r.err);
+  el.innerHTML = rows.length ? rows.map(r => `<div class="${r.err ? "err" : ""}">${esc(r.t)}</div>`).join("") : '<div class="mt">No GPU driver messages' + (only ? " flagged as errors" : "") + ".</div>";
+  el.scrollTop = el.scrollHeight;
+}
+
+drawStages(); loadSystem(); loadJobs(); loadCaps(); loadPs(); loadLog();
+setInterval(loadPs, 2000); setInterval(loadSystem, 15000);
+</script>
+</body>
+</html>

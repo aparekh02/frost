@@ -70,10 +70,19 @@ fn isolation_and_core_placement() {
     assert_eq!(p["write_root"], true);
     assert_eq!(p["fds"], true);
     assert!(p["gpu"].is_string(), "sandboxed capsule could not reach the GPU broker");
+    #[cfg(target_os = "macos")]
     assert_eq!(p["qos"], 9, "efficiency capsule must run at QoS BACKGROUND");
+    #[cfg(target_os = "linux")]
+    assert_eq!(p["nice"], fb_core::sched::BACKGROUND_NICE as i64, "efficiency capsule must run at background nice");
     let (_, ecores) = fb_core::sched::core_topology();
     let cpus = p["cpus"].as_array().unwrap();
     assert!(cpus.len() as u32 <= ecores, "background capsule ran on {} cpus (> {ecores} E-cores): {cpus:?}", cpus.len());
+    #[cfg(target_os = "linux")]
+    {
+        // Linux pins the efficiency class to the E-cores with an affinity mask.
+        let e = fb_core::sched::efficiency_cpus();
+        assert!(cpus.iter().all(|c| e.contains(&(c.as_u64().unwrap() as usize))), "ran outside E-cores {e:?}: {cpus:?}");
+    }
 }
 
 #[test]

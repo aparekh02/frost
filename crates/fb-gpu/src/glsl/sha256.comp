@@ -1,0 +1,76 @@
+#version 450
+// id 3: sha256 batch — hash `n` messages of `len` bytes laid out every `stride` bytes.
+// Output: 32-byte big-endian digests, contiguous. Bytes are read out of 32-bit words
+// (little endian), so no 8-bit storage feature is needed.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer I { uint win[]; };
+layout(std430, set = 0, binding = 1) buffer O { uint wout[]; };
+layout(push_constant) uniform P { uint n; uint len; uint stride; } p;
+
+const uint K256[64] = uint[64](
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u);
+
+uint rotr(uint x, uint n) { return (x >> n) | (x << (32u - n)); }
+uint in_byte(uint i) { return (win[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu; }
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (gid >= p.n) { return; }
+    uint m0 = gid * p.stride;
+    uint len = p.len;
+    uint nblocks = (len + 9u + 63u) / 64u;
+    uint bl_lo = len << 3u;
+    uint bl_hi = len >> 29u;
+    uint h[8] = uint[8](0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u);
+    uint w[64];
+    for (uint b = 0u; b < nblocks; b++) {
+        uint base = b * 64u;
+        bool last = (b == nblocks - 1u);
+        for (uint t = 0u; t < 16u; t++) {
+            uint v = 0u;
+            for (uint k = 0u; k < 4u; k++) {
+                uint i = base + t * 4u + k;
+                uint byte = 0u;
+                if (last && t >= 14u) {
+                    uint pos = (t - 14u) * 4u + k;
+                    if (pos < 4u) { byte = (bl_hi >> ((3u - pos) * 8u)) & 0xffu; }
+                    else { byte = (bl_lo >> ((7u - pos) * 8u)) & 0xffu; }
+                } else if (i < len) {
+                    byte = in_byte(m0 + i);
+                } else if (i == len) {
+                    byte = 0x80u;
+                }
+                v = (v << 8u) | byte;
+            }
+            w[t] = v;
+        }
+        for (uint t = 16u; t < 64u; t++) {
+            uint s0 = rotr(w[t - 15u], 7u) ^ rotr(w[t - 15u], 18u) ^ (w[t - 15u] >> 3u);
+            uint s1 = rotr(w[t - 2u], 17u) ^ rotr(w[t - 2u], 19u) ^ (w[t - 2u] >> 10u);
+            w[t] = w[t - 16u] + s0 + w[t - 7u] + s1;
+        }
+        uint a = h[0]; uint bb = h[1]; uint c = h[2]; uint d = h[3];
+        uint e = h[4]; uint f = h[5]; uint g = h[6]; uint hh = h[7];
+        for (uint t = 0u; t < 64u; t++) {
+            uint S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            uint ch = (e & f) ^ (~e & g);
+            uint t1 = hh + S1 + ch + K256[t] + w[t];
+            uint S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            uint mj = (a & bb) ^ (a & c) ^ (bb & c);
+            uint t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    for (uint i = 0u; i < 8u; i++) {
+        uint x = h[i];
+        wout[gid * 8u + i] = (x >> 24u) | ((x >> 8u) & 0xff00u) | ((x << 8u) & 0xff0000u) | (x << 24u);
+    }
+}

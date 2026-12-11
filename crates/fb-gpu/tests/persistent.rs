@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")] // probes MSL coherence modes; Metal-specific
 //! Experiment: can a persistent GPU kernel poll a CPU-written mailbox in unified memory?
 //! Tries several MSL coherence strategies and reports which (if any) observe CPU writes.
 use fb_core::abi::{BufRef, Job};

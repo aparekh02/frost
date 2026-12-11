@@ -1,44 +1,97 @@
-//! mach_absolute_time helpers (on Apple Silicon one tick = 125/3 ns, i.e. 24 MHz).
+//! Monotonic time helpers.
+//!
+//! * **macOS**: `mach_absolute_time` ticks (on Apple Silicon one tick = 125/3 ns, 24 MHz).
+//! * **Linux**: `CLOCK_MONOTONIC` — a "tick" is one nanosecond, so the tick/ns conversions
+//!   are the identity. Both clocks are system-wide, so values are comparable across processes
+//!   (daemon ↔ capsule timestamps in [`crate::abi::Completion`]).
 
-use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::sync::OnceLock;
 
-#[repr(C)]
-#[derive(Default)]
-struct MachTimebaseInfo {
-    numer: u32,
-    denom: u32,
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+        fn mach_wait_until(deadline: u64) -> i32;
+    }
+
+    fn timebase() -> (u64, u64) {
+        static TB: OnceLock<(u64, u64)> = OnceLock::new();
+        *TB.get_or_init(|| {
+            let mut i = MachTimebaseInfo::default();
+            unsafe { mach_timebase_info(&mut i) };
+            (i.numer as u64, i.denom as u64)
+        })
+    }
+
+    #[inline]
+    pub fn ticks() -> u64 {
+        unsafe { mach_absolute_time() }
+    }
+
+    #[inline]
+    pub fn ticks_to_ns(t: u64) -> u64 {
+        let (n, d) = timebase();
+        ((t as u128 * n as u128) / d as u128) as u64
+    }
+
+    #[inline]
+    pub fn ns_to_ticks(ns: u64) -> u64 {
+        let (n, d) = timebase();
+        ((ns as u128 * d as u128) / n as u128) as u64
+    }
+
+    /// Sleep until the absolute tick deadline (`mach_wait_until`).
+    pub fn sleep_until_ticks(deadline: u64) {
+        unsafe { mach_wait_until(deadline) };
+    }
 }
 
-extern "C" {
-    fn mach_absolute_time() -> u64;
-    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+#[cfg(target_os = "linux")]
+mod imp {
+    #[inline]
+    pub fn ticks() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    #[inline]
+    pub fn ticks_to_ns(t: u64) -> u64 {
+        t
+    }
+
+    #[inline]
+    pub fn ns_to_ticks(ns: u64) -> u64 {
+        ns
+    }
+
+    /// Sleep until the absolute tick deadline (`clock_nanosleep(TIMER_ABSTIME)`). RT threads
+    /// have zero timer slack, so this is the Linux equivalent of `mach_wait_until`.
+    pub fn sleep_until_ticks(deadline: u64) {
+        let ts = libc::timespec {
+            tv_sec: (deadline / 1_000_000_000) as libc::time_t,
+            tv_nsec: (deadline % 1_000_000_000) as libc::c_long,
+        };
+        loop {
+            let r = unsafe {
+                libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &ts, std::ptr::null_mut())
+            };
+            if r != libc::EINTR {
+                break;
+            }
+        }
+    }
 }
 
-fn timebase() -> (u64, u64) {
-    static TB: OnceLock<(u64, u64)> = OnceLock::new();
-    *TB.get_or_init(|| {
-        let mut i = MachTimebaseInfo::default();
-        unsafe { mach_timebase_info(&mut i) };
-        (i.numer as u64, i.denom as u64)
-    })
-}
-
-#[inline]
-pub fn ticks() -> u64 {
-    unsafe { mach_absolute_time() }
-}
-
-#[inline]
-pub fn ticks_to_ns(t: u64) -> u64 {
-    let (n, d) = timebase();
-    ((t as u128 * n as u128) / d as u128) as u64
-}
-
-#[inline]
-pub fn ns_to_ticks(ns: u64) -> u64 {
-    let (n, d) = timebase();
-    ((ns as u128 * d as u128) / n as u128) as u64
-}
+pub use imp::{ns_to_ticks, sleep_until_ticks, ticks, ticks_to_ns};
 
 /// Monotonic nanoseconds, comparable across processes on the same machine.
 #[inline]
