@@ -9,7 +9,7 @@ It works through NAT (campus Wi-Fi, home routers, hotspots) with no port forward
 | Shell, compute, files | Tailscale SSH | `ssh user@frost-mini` |
 | Shell (fallback) | OpenSSH, tailnet only | `ssh -p 2222 user@frost-mini` (Linux password) |
 | Full desktop | KDE KRdp (RDP) | `frost-mini:3389`, tailnet only |
-| GPU / capsule console | Frost Console via SSH tunnel | `http://127.0.0.1:7878/?t=<token>` |
+| GPU / capsule console | Frost Console via `tailscale serve` | `http://frost-mini:8080/?t=<token>` |
 
 ## Mac mini side (once)
 
@@ -56,12 +56,12 @@ What it changes, and how to undo each part:
      is expected because KRdp made its own certificate. To be sure you're talking to the mini,
      compare the SHA-256 fingerprint with the one printed on the mini by
      `openssl x509 -in ~/.local/share/krdpserver/krdp.crt -noout -fingerprint -sha256`.
-4. **Frost Console in your Mac's browser.**
+4. **Frost Console in your Mac's browser.** Get the token once, then open the link (no tunnel):
 
-       ssh user@frost-mini cat .config/frost-console/token     # once, copy the token
-       ssh -N -L 7878:127.0.0.1:7878 user@frost-mini           # keep running
+       ssh user@frost-mini cat .config/frost-console/token
 
-   Then open `http://127.0.0.1:7878/?t=<token>` on the MacBook.
+   Open `http://frost-mini:8080/?t=<token>`. It's plain HTTP, but it travels inside the
+   encrypted WireGuard tunnel, and only devices in your tailnet can reach it.
 
 ## Notes
 - **Device-key expiry.** In the Tailscale admin console (Machines → frost-mini → ⋯), choose

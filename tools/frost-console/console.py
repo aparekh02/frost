@@ -19,6 +19,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 REL = os.path.join(REPO, "target", "release")
 TOKEN = secrets.token_urlsafe(18)
 SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "frost", "frostd.sock")
+ALLOWED_HOSTS = {"127.0.0.1", "localhost"}  # plus --allow-host names (e.g. a tailnet name)
 GPU_LOCK = threading.Lock()  # one GPU job (self-test / lab run) at a time
 
 
@@ -146,8 +147,10 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def authed(self, q):
-        host = self.headers.get("Host", "")
-        if host not in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"):
+        # Only known names (blocks DNS rebinding). The port is ignored because a proxy such as
+        # `tailscale serve` forwards the client's Host, which carries the proxy's port.
+        host = self.headers.get("Host", "").rsplit(":", 1)[0].rstrip(".").lower()
+        if host not in ALLOWED_HOSTS:
             return False
         tok = self.headers.get("X-Frost-Token") or q.get("t", [""])[0]
         return secrets.compare_digest(tok, TOKEN)
@@ -262,8 +265,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=7878)
     ap.add_argument("--open", action="store_true", help="open the console in the default browser")
+    ap.add_argument("--allow-host", action="append", default=[],
+                    help="also accept this Host name (e.g. the tailnet name when served by `tailscale serve`)")
     ap.add_argument("--token-file", help="keep the access token in this file (created 0600) so the URL survives restarts")
     a = ap.parse_args()
+    ALLOWED_HOSTS.update(h.rstrip(".").lower() for h in a.allow_host)
     global TOKEN
     if a.token_file:
         os.makedirs(os.path.dirname(os.path.abspath(a.token_file)), mode=0o700, exist_ok=True)

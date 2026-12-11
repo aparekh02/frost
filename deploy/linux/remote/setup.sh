@@ -27,9 +27,7 @@ ExecStart=%h/.local/bin/frost-krdp-tailnet
 Restart=always
 RestartSec=10
 EOF
-sed "s|@REPO@|$repo|g" "$here/frost-console.service" > ~/.config/systemd/user/frost-console.service
 systemctl --user daemon-reload
-systemctl --user enable --now frost-console.service
 
 echo "== Tailscale login"
 if tailscale status >/dev/null 2>&1; then
@@ -44,10 +42,19 @@ else
     echo "waiting for sign-in..."
     until tailscale status >/dev/null 2>&1; do sleep 2; done
 fi
+# Frost Console: localhost-only server, published to the tailnet by `tailscale serve`
+# (reachable only by your own devices; no SSH tunnel needed). It must accept the tailnet names.
+fqdn=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+allow="--allow-host $host --allow-host $fqdn --allow-host $(tailscale ip -4)"
+sed -e "s|@REPO@|$repo|g" -e "s|@ALLOW@|$allow|" "$here/frost-console.service" > ~/.config/systemd/user/frost-console.service
+systemctl --user daemon-reload
+systemctl --user enable frost-console.service
+systemctl --user restart frost-console.service
+tailscale serve --bg --http=8080 http://127.0.0.1:7878
 systemctl --user enable app-org.kde.krdpserver.service
 systemctl --user restart app-org.kde.krdpserver.service
 echo
 echo "READY: $host  $(tailscale ip -4)"
 echo "  ssh $(id -un)@$host"
 echo "  RDP: $host:3389  (user $(id -un), your Linux password)"
-echo "  console token: $(cat ~/.config/frost-console/token 2>/dev/null)"
+echo "  console: http://$host:8080/?t=$(cat ~/.config/frost-console/token 2>/dev/null)"

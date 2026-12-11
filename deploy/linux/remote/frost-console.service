@@ -1,11 +1,11 @@
-# systemd user unit: Frost Console on 127.0.0.1:7878 (reach it remotely through an SSH tunnel).
-# setup.sh replaces @REPO@ with the repo path.
+# systemd user unit: Frost Console on 127.0.0.1:7878, published to the tailnet by `tailscale serve`.
+# setup.sh replaces @REPO@ with the repo path and @ALLOW@ with --allow-host flags for the tailnet names.
 [Unit]
 Description=Frost Console (local GPU/capsule web UI)
 After=graphical-session.target
 
 [Service]
-ExecStart=/usr/bin/python3 @REPO@/tools/frost-console/console.py --port 7878 --token-file %h/.config/frost-console/token
+ExecStart=/usr/bin/python3 @REPO@/tools/frost-console/console.py --port 7878 --token-file %h/.config/frost-console/token @ALLOW@
 Restart=on-failure
 RestartSec=3
 
