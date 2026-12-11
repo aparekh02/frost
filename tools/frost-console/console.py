@@ -262,7 +262,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=7878)
     ap.add_argument("--open", action="store_true", help="open the console in the default browser")
+    ap.add_argument("--token-file", help="keep the access token in this file (created 0600) so the URL survives restarts")
     a = ap.parse_args()
+    global TOKEN
+    if a.token_file:
+        os.makedirs(os.path.dirname(os.path.abspath(a.token_file)), mode=0o700, exist_ok=True)
+        try:
+            with open(a.token_file) as f:
+                TOKEN = f.read().strip() or TOKEN
+        except FileNotFoundError:
+            fd = os.open(a.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(TOKEN + "\n")
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
     url = f"http://127.0.0.1:{a.port}/?t={TOKEN}"
     print(f"Frost Console → {url}", flush=True)
