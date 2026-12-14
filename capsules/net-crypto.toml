@@ -1,0 +1,20 @@
+# Low-latency authenticated networking + crypto in a sandboxed capsule, with GPU batch-hash
+# offload through the broker. network = true gives the capsule the host network namespace.
+name = "net-crypto"
+exec = "../target/release/net-crypto"
+args = ["--iters", "20000", "--rt", "--tcp-port", "47100", "--external", "1.1.1.1:443"]
+[cpu]
+class = "performance"
+realtime = { period_us = 1000, computation_us = 500, constraint_us = 900 }
+[memory]
+limit_mb = 512
+[gpu]
+arena_mb = 16
+priority = 50
+keep_warm = true   # sparse latency-critical GPU jobs: broker keeps GPU clocks up
+[sandbox]
+network = true
+# Port allowlist (Landlock): outbound TCP only to 443 and the loopback RTT server's
+# port; the capsule may listen only on that port.
+tcp_connect = [443, 47100]
+tcp_bind = [47100]

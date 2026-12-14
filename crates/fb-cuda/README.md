@@ -153,6 +153,25 @@ transposed in memory**. Supported subset: `CUBLAS_OP_N`/`OP_N` with packed leadi
 to release), so buffer-churning workloads skip repeated Metal allocations — and because the
 memory is unified, host↔device transfers stay zero-copy `memcpy`s.
 
+## Linux (Vulkan) backend
+
+On Linux the same API is served by `src/vulkan.rs`: CUDA-C is translated to GLSL compute
+and compiled to SPIR-V in-process; buffers are host-visible device memory, so `CUdeviceptr`
+stays a host address. Differences from the Metal backend:
+
+* **Stream recording**: launches are recorded and flushed as one command buffer at the next
+  synchronization point (device memcpy, synchronize, CPU GEMM, or 256 launches); async
+  launch ~2.4 µs, launch+sync ~60 µs on an M4 under Gravity. `FROST_CUDA_STREAM=0` disables.
+* **SGEMM**: a generated register-blocked GPU kernel (~510 GFLOP/s at 4096³) and a NEON CPU
+  engine (`src/neon.rs`, 577 GFLOP/s on 10 cores, persistent thread pool). `Auto` uses NEON
+  for m ≤ 8 (decode/GEMV) and for products up to `FROST_GEMM_CPU_MAX_FLOP` (3·10⁸), the GPU
+  above. There is no Accelerate on Linux.
+* **`__shared__` multi-dimensional arrays** are emitted with reversed dimensions to match
+  naga's layout, and every `__syncthreads()` is a true workgroup barrier (fb-gpu rewrites
+  naga's subgroup-scoped barriers).
+
+See ARCHITECTURE.md § "`fb-cuda` on Linux" and § "GEMM engines".
+
 ## Relation to issue #9 (NVIDIA CUDA support)
 
 Issue #9 scopes two backends. This crate delivers **Option A — local CUDA→Metal**:

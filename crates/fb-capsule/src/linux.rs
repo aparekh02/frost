@@ -36,6 +36,7 @@ const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
 const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
 pub const FS_EXECUTE: u64 = 1 << 0;
 pub const FS_WRITE_FILE: u64 = 1 << 1;
@@ -70,6 +71,12 @@ struct RulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
     scoped: u64,
+}
+
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
 }
 
 #[repr(C, packed)]
@@ -228,6 +235,8 @@ pub struct Policy {
     pub scoped: u64,
     pub unshare_flags: libc::c_int,
     pub network: bool,
+    /// Landlock TCP port rules: (port, NET_BIND_TCP | NET_CONNECT_TCP).
+    pub net_ports: Vec<(u64, u64)>,
     pub cpus: Vec<usize>,
     pub nice: Option<i32>,
 }
@@ -320,7 +329,28 @@ impl Policy {
             }
             add(Path::new("/etc/drirc"), FS_READ_FILE, "gpu_direct: Mesa config");
         }
-        let net_handled = if abi >= 4 && !m.sandbox.network { NET_BIND_TCP | NET_CONNECT_TCP } else { 0 };
+        // TCP: no network at all, or (with network) an optional per-port allowlist.
+        let mut net_ports: Vec<(u64, u64)> = Vec::new();
+        let net_handled = if abi < 4 {
+            0
+        } else if !m.sandbox.network {
+            NET_BIND_TCP | NET_CONNECT_TCP
+        } else {
+            let mut h = 0;
+            let mut add_port = |port: u16, right: u64| match net_ports.iter_mut().find(|(p, _)| *p == port as u64) {
+                Some((_, r)) => *r |= right,
+                None => net_ports.push((port as u64, right)),
+            };
+            if let Some(ports) = &m.sandbox.tcp_connect {
+                h |= NET_CONNECT_TCP;
+                ports.iter().for_each(|&p| add_port(p, NET_CONNECT_TCP));
+            }
+            if let Some(ports) = &m.sandbox.tcp_bind {
+                h |= NET_BIND_TCP;
+                ports.iter().for_each(|&p| add_port(p, NET_BIND_TCP));
+            }
+            h
+        };
         let scoped = if abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL } else { 0 };
         let mut unshare_flags = libc::CLONE_NEWUSER | libc::CLONE_NEWIPC;
         if !m.sandbox.network {
@@ -342,6 +372,7 @@ impl Policy {
             scoped,
             unshare_flags,
             network: m.sandbox.network,
+            net_ports,
             cpus,
             nice,
         }
@@ -389,8 +420,19 @@ pub fn profile(m: &Manifest, exec: &Path, root: &Path) -> String {
         "namespaces: user(identity-mapped) ipc{}\n",
         if p.network { " — network: host (sandbox.network = true)" } else { " net(private, no interfaces)" }
     ));
-    if p.handled_net != 0 {
+    if p.handled_net != 0 && !p.network {
         s.push_str("landlock net: tcp bind/connect denied\n");
+    } else if p.handled_net != 0 {
+        let list = |right: u64| -> String {
+            let v: Vec<String> = p.net_ports.iter().filter(|(_, r)| r & right != 0).map(|(port, _)| port.to_string()).collect();
+            if v.is_empty() { "none".into() } else { v.join(",") }
+        };
+        if p.handled_net & NET_CONNECT_TCP != 0 {
+            s.push_str(&format!("landlock net: tcp connect only to ports {}\n", list(NET_CONNECT_TCP)));
+        }
+        if p.handled_net & NET_BIND_TCP != 0 {
+            s.push_str(&format!("landlock net: tcp bind only to ports {}\n", list(NET_BIND_TCP)));
+        }
     }
     if p.scoped != 0 {
         s.push_str("landlock scope: abstract unix sockets, signals (confined to the capsule)\n");
@@ -414,6 +456,7 @@ pub fn profile(m: &Manifest, exec: &Path, root: &Path) -> String {
 struct ChildPlan {
     sandbox: bool,
     grants: Vec<(CString, u64)>,
+    ports: Vec<(u64, u64)>,
     attr: RulesetAttr,
     unshare_flags: libc::c_int,
     uid_map: Vec<u8>,
@@ -466,7 +509,9 @@ unsafe fn enter_capsule(p: &ChildPlan) -> std::io::Result<()> {
     }
     let rl = libc::rlimit { rlim_cur: p.memlock, rlim_max: p.memlock };
     libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl);
-    let rl = libc::rlimit { rlim_cur: p.rttime_us, rlim_max: p.rttime_us };
+    // Soft < hard: SIGXCPU first (fb-core demotes the overrunning thread), SIGKILL only
+    // at the hard limit. rtkit checks only the hard limit.
+    let rl = libc::rlimit { rlim_cur: fb_core::sched::rttime_soft_us(p.rttime_us), rlim_max: p.rttime_us };
     libc::setrlimit(libc::RLIMIT_RTTIME, &rl);
     if let Some(set) = &p.cpus {
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
@@ -510,6 +555,12 @@ unsafe fn enter_capsule(p: &ChildPlan) -> std::io::Result<()> {
         for (path, access) in &p.grants {
             add(path, *access)?;
         }
+        for &(port, access) in &p.ports {
+            let attr = NetPortAttr { allowed_access: access, port };
+            if libc::syscall(SYS_LANDLOCK_ADD_RULE, rs, LANDLOCK_RULE_NET_PORT, &attr as *const NetPortAttr, 0u32) != 0 {
+                return Err(os_err());
+            }
+        }
         // Its own /proc/<pid> (read-only): /proc/self resolves to this very process, which
         // keeps its pid across the in-place exec.
         add(&CString::from_vec_unchecked(b"/proc/self".to_vec()), (FS_READ_FILE | FS_READ_DIR) & p.attr.handled_access_fs)?;
@@ -541,6 +592,9 @@ pub fn spawn(spec: SpawnSpec<'_>) -> Result<Child> {
     }
     std::fs::create_dir_all(&spec.root).with_context(|| format!("mkdir {}", spec.root.display()))?;
     let pol = Policy::for_capsule(m, &spec.exec, &spec.root);
+    if m.sandbox.enabled && m.sandbox.network && (m.sandbox.tcp_connect.is_some() || m.sandbox.tcp_bind.is_some()) && pol.abi < 4 {
+        bail!("capsule {}: sandbox.tcp_connect/tcp_bind need Landlock ABI 4 (kernel has {}); refusing to run with an unenforced port allowlist", m.name, pol.abi);
+    }
     if m.sandbox.enabled && pol.abi == 0 {
         bail!("capsule {}: Landlock is unavailable on this kernel; refusing to run it unsandboxed (set sandbox.enabled = false to override)", m.name);
     }
@@ -549,6 +603,7 @@ pub fn spawn(spec: SpawnSpec<'_>) -> Result<Child> {
     let plan = ChildPlan {
         sandbox: m.sandbox.enabled,
         grants: pol.grants.iter().map(|g| Ok((cs(g.path.as_os_str().as_encoded_bytes())?, g.access))).collect::<Result<_>>()?,
+        ports: pol.net_ports.clone(),
         attr: RulesetAttr { handled_access_fs: pol.handled_fs, handled_access_net: pol.handled_net, scoped: pol.scoped },
         unshare_flags: pol.unshare_flags,
         uid_map: format!("{uid} {uid} 1\n").into_bytes(),
@@ -633,6 +688,42 @@ mod tests {
         assert!(!so.contains("READ_ETC"), "sandbox allowed reading /etc/hosts");
         assert!(!so.contains("SUBSHELL") && se.contains("fork"), "sandbox allowed fork: {se}");
         assert!(!so.contains("NET"), "sandbox allowed network");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn tcp_port_allowlist_is_enforced() {
+        // Two listeners outside the sandbox; the capsule (host network) may connect to A only
+        // and may not listen anywhere.
+        let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let root = std::env::temp_dir().join(format!("fbcap-ports-{}", std::process::id()));
+        let script = format!("exec 3<>/dev/tcp/127.0.0.1/{pa} && echo OK_A; exec 4<>/dev/tcp/127.0.0.1/{pb} && echo OK_B; echo done");
+        let m = Manifest::parse(&format!(
+            "name='t'\nexec='/bin/bash'\nargs=['-c', {script:?}]\n[sandbox]\nnetwork = true\ntcp_connect = [{pa}]\ntcp_bind = []"
+        ))
+        .unwrap();
+        let prof = profile(&m, Path::new("/bin/bash"), &root);
+        assert!(prof.contains(&format!("tcp connect only to ports {pa}")), "{prof}");
+        assert!(prof.contains("tcp bind only to ports none"), "{prof}");
+        let out = spawn(SpawnSpec {
+            manifest: &m,
+            exec: "/bin/bash".into(),
+            root: root.clone(),
+            inherit: vec![],
+            env: vec![],
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+        })
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert!(so.contains("done"), "stdout={so} stderr={se}");
+        assert!(so.contains("OK_A"), "allowed port was blocked: stdout={so} stderr={se}");
+        assert!(!so.contains("OK_B"), "port allowlist not enforced: stdout={so}");
         std::fs::remove_dir_all(root).ok();
     }
 }

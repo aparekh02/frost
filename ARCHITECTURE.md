@@ -1,7 +1,21 @@
 # Frost Bridge — Architecture
 
-A native macOS runtime that runs latency-critical Rust workloads in isolated **capsules**
-and gives them brokered, zero-copy access to the Apple Silicon GPU and unified memory.
+A native runtime that runs latency-critical Rust workloads (AI inference, low-latency
+network and crypto services, GPU graphics) in isolated **capsules** and gives them brokered,
+zero-copy access to the GPU and unified memory. It runs on **macOS** (Seatbelt + Metal) and
+on **Linux** (namespaces + Landlock + seccomp + Vulkan; primary target: Apple Silicon under
+Asahi-derived kernels such as Gravity). The first half of this document describes the design
+in its original macOS form; everything platform-neutral (ABI, scheduler, trust domains,
+graphics plane) applies to both. [§ Linux](#linux-port-asahi-on-apple-silicon-or-any-linux-with-vulkan)
+then describes how every layer works on Linux, including the GPU plane internals, `fb-cuda`,
+the AI and network/crypto paths, resource management, and a reference of every manifest field
+and environment variable.
+
+Contents: Why not Docker · Components · Data plane · Trust boundary · Scheduling · Trust
+domains · Gravity graphics plane · Measured (macOS) · Negative results · Limits · **Linux
+port**: capsule lifecycle · sandbox · network & raw sockets · real-time & RTTIME watchdog ·
+Vulkan GPU plane · `fb-cuda` · GEMM engines · AI inference · network & crypto · resource
+management · reference (manifest, env, CLI) · measured (Linux) · root causes found.
 
 ## Why not Docker?
 
@@ -48,10 +62,10 @@ provide natively, and puts one trusted process, `frostd`, in charge of the GPU.
 
 | Crate        | Role |
 |--------------|------|
-| `fb-core`    | ABI (arena header, `Job`, `Completion`), SPSC rings in shared memory, arenas, manifest, scheduling (RT, QoS, rusage), `os_sync_wait_on_address` doorbells |
-| `fb-gpu`     | Metal: device, per-capsule queues, kernel registry (built-in MSL + custom), zero-copy wrap, validated batch encoding, job splitting, and the **hardware render pipeline** (vertex+fragment, texture aliasing an arena framebuffer) for the graphics plane |
-| `fb-cuda`    | CUDA-compatible runtime over Metal (`cuda` branch): CUDA Driver/Runtime C ABI, CUDA-C→MSL translation, and a CUDA-Q-style GPU statevector simulator. Not NVIDIA CUDA — a compatibility layer for Apple Silicon. See `crates/fb-cuda/README.md` |
-| `fb-capsule` | Seatbelt profile generation and process spawning |
+| `fb-core`    | ABI (arena header, `Job`, `Completion`), SPSC rings in shared memory, arenas, manifest, wire protocol (`proto.rs`: control/sched messages, raw-socket kinds), scheduling (RT, QoS/affinity, rusage, the Linux RTTIME watchdog), `os_sync_wait_on_address` / futex doorbells |
+| `fb-gpu`     | GPU plane. `metal.rs` (macOS) and `vulkan.rs` (Linux): device, per-capsule queues, kernel registry (built-in MSL/GLSL + custom), zero-copy arena wrap, validated batch encoding, job splitting, completion detection, and the **hardware render pipeline** (vertex+fragment) for the graphics plane |
+| `fb-cuda`    | CUDA-compatible runtime: CUDA Driver/Runtime C ABI (`libfb_cuda.dylib`/`.so`), CUDA-C→MSL (macOS) or CUDA-C→GLSL (Linux) translation, stream-recorded launches, SGEMM engines (GPU kernel + Accelerate/AMX on macOS, NEON on Linux), and a CUDA-Q-style statevector simulator. Not NVIDIA CUDA — a compatibility layer. See `crates/fb-cuda/README.md` |
+| `fb-capsule` | Sandbox generation and process spawning: Seatbelt (`macos.rs`) or namespaces + Landlock + seccomp (`linux.rs`) |
 | `fb-client`  | What a workload links: connect from inherited fds, bump-allocate GPU memory, submit/wait |
 | `frostd`     | Supervisor + broker: `run`, `serve`, `ctl`, `info`, `profile`, `bench-direct` |
 | `workloads`  | Example capsules + end-to-end tests |
@@ -222,7 +236,10 @@ so the `gravity` plane accelerates graphics the way a real engine does: it hands
   textures. Frames stay byte-identical to depth 1 (tested). At matched submission strategy the
   brokered path (depth 1 ≈ 2,490 fps) equals direct Metal (≈ 2,440 fps) — the container is
   essentially free; pipelining is the lever for throughput, and it works just as well through
-  the bridge.
+  the bridge. *On Linux/Gravity the picture differs:* depth 1 is already GPU-bound (~5,000
+  fps) thanks to the completion word, and queued frames pay a kernel retire delay, so the
+  dispatcher submits frames one at a time (`serialize_render`); depth N then still lets the
+  capsule build the next frame while the GPU draws, at the same ~4,800–5,000 fps.
 
 Headless the capsule reports frames/s and per-frame GPU time; `--dump DIR` writes the frames
 as PPM images, `--mode compute` selects the software path, `--balls N` scales the scene,
@@ -279,33 +296,391 @@ given seed (the e2e tests render twice and compare a checksum, across paths and 
 ## Linux port (Asahi on Apple Silicon, or any Linux with Vulkan)
 
 The same daemon, ABI and RPC run on Linux; only the OS mechanisms underneath change. Every
-platform-specific piece sits behind `cfg(target_os)`, and the macOS build is unchanged.
+platform-specific piece sits behind `cfg(target_os)`, and the macOS build is unchanged
+(`cargo check --target aarch64-apple-darwin --workspace --tests` is part of the release
+check).
 
 | Piece                 | macOS                                   | Linux                                                                          |
 |-----------------------|-----------------------------------------|--------------------------------------------------------------------------------|
 | Capsule sandbox       | Seatbelt profile via `sandbox-exec`, exec in place | `fb-capsule/src/linux.rs`, run in the forked child before an in-place `execve` (the pid is kept, so the `Hello` pid check holds): own pgroup → close-on-exec everything except the granted fds → rlimits/affinity/nice → `unshare(USER\|IPC[\|NET])` with identity uid/gid maps → `NO_NEW_PRIVS` → **Landlock** → **seccomp** |
 | Filesystem            | SBPL allow-list                          | Landlock handles every fs right the kernel knows (ABI 9 includes `connect()` to pathname UNIX sockets, so D-Bus and the frostd socket are unreachable). Grants: the binary and its ELF interpreter (exec), the shared libraries, `/dev/null` and friends, its own `/proc/self`, its root (rw), and the manifest's `sandbox.read`/`write`. `gpu_direct` adds `/dev/dri` with device ioctls plus the Vulkan/Mesa discovery files |
-| Network               | SBPL `network*` deny                     | private, empty network namespace and Landlock TCP bind/connect deny (`sandbox.network = true` keeps the host netns) |
+| Network               | SBPL `network*` deny / per-port rules    | default: private, empty network namespace + Landlock TCP bind/connect deny. `sandbox.network = true` keeps the host netns; `tcp_connect`/`tcp_bind` then restrict TCP to listed ports (Landlock ABI ≥ 4). Raw/packet sockets are **brokered** by frostd (`raw_sockets`) |
 | Processes             | `process-fork` deny                      | seccomp: `clone` without `CLONE_THREAD` → EPERM, `clone3` → ENOSYS (libc falls back to `clone`), plus ptrace/mount/namespaces/bpf/io_uring/keyring/module syscalls denied; exec of anything but its own binary is denied by Landlock |
 | IPC / signals         | SBPL                                     | IPC namespace; Landlock scopes abstract UNIX sockets and signals to the capsule |
 | Core classes          | QoS → P/E cores                          | affinity mask from `cpu_capacity` (P = cpu0,7-9 and E = cpu1-6 on the M4) + nice 10 for the background class |
-| Real-time             | Mach time-constraint policy (any thread) | the capsule asks frostd over `FROST_SCHED_FD`; frostd checks that the thread belongs to the capsule and against the manifest budget, then grants `SCHED_DEADLINE` → `SCHED_FIFO` → rtkit `SCHED_RR`; `RLIMIT_RTTIME` bounds it |
+| Real-time             | Mach time-constraint policy (any thread) | the capsule asks frostd over `FROST_SCHED_FD`; frostd checks the thread belongs to the capsule and the manifest budget, then grants `SCHED_DEADLINE` → `SCHED_FIFO` → rtkit `SCHED_RR`; `RLIMIT_RTTIME` bounds it and a SIGXCPU watchdog demotes (not kills) runaways |
 | Wait/wake             | `os_sync_wait_on_address`                | shared futex on the arena's control page                                        |
-| GPU                   | Metal                                    | Vulkan (`fb-gpu/src/vulkan.rs`): one device, push-descriptor storage buffers and 32 B push constants per dispatch, `robustBufferAccess`, plus naga `ReadZeroSkipWrite` bounds checks on every shader |
+| GPU                   | Metal                                    | Vulkan 1.3 (`fb-gpu/src/vulkan.rs`): one device, push-descriptor storage buffers and push constants per dispatch, `robustBufferAccess` + naga `ReadZeroSkipWrite` bounds checks, completion detected through a host-visible **completion word** instead of the (late) fence |
 | Arena                 | one file mapping, `newBufferWithBytesNoCopy` | control pages are a memfd; the data region is GPU memory exported as a **dma-buf** (falling back to host-pointer import); both are mapped contiguously, so `ArenaHeader`/rings/offsets are identical. The capsule receives `FROST_ARENA_DATA_FD` and maps the same two fds |
-| Kernels               | MSL                                      | GLSL 450 compiled in-process to SPIR-V (built-ins in `fb-gpu/src/glsl/`; custom kernels are validated to use only the shared layout) |
-| Graphics plane        | render into a texture aliasing the arena | dynamic rendering into an optimal-tiling image, then a copy into the arena framebuffer in the same submission (`stride = round_up(w*4, 256)` as on Metal) |
-| `fb-cuda`             | CUDA-C → MSL                             | CUDA-C → GLSL (one module per kernel and block shape, cached); pointers are host-visible GPU memory, so `DevicePtr` is still a host address and the C ABI is unchanged (`libfb_cuda.so`) |
+| Kernels               | MSL                                      | GLSL 450 compiled in-process to SPIR-V by naga (built-ins in `fb-gpu/src/glsl/`; custom kernels are validated to use only the shared layout) |
+| Graphics plane        | render into a texture aliasing the arena | dynamic rendering into an optimal-tiling image, then a copy into the arena framebuffer in the same submission (`stride = round_up(w*4, 256)` as on Metal); Y orientation calibrated at startup |
+| `fb-cuda`             | CUDA-C → MSL, Accelerate/AMX GEMM        | CUDA-C → GLSL (one module per kernel and block shape, cached), stream-recorded launches, register-blocked GPU SGEMM + NEON SGEMM; `DevicePtr` is still a host address, so the C ABI is unchanged (`libfb_cuda.so`) |
+| Hashing / crypto      | CPU SHA extensions via `sha2`            | `sha2` with the `asm` feature → ARMv8 SHA-256 instructions (8× the portable code) |
 
 Within one trust domain the Linux backend is stricter than Metal. A custom kernel can only
 touch the descriptor ranges frostd bound after validating them against the capsule's
 window, because SPIR-V access is bounds-checked. Separate domains still get separate broker
 processes, and therefore separate GPU address spaces.
 
+### Capsule lifecycle on Linux
+
+```
+ frostd run cap.toml
+  │ parse + validate manifest (fb-core/manifest.rs)
+  │ create arena: memfd control pages + dma-buf GPU data region (Gpu::alloc_arena)
+  │ open brokered raw sockets (sandbox.raw_sockets; needs CAP_NET_RAW on frostd)
+  │ socketpairs: control (FROST_CTL_FD), real-time requests (FROST_SCHED_FD)
+  │ fork ──────────────────────────────────────────────▶ child (fb-capsule/linux.rs)
+  │                                                       setpgid · close-on-exec all but granted fds
+  │                                                       rlimits (CPU, MEMLOCK, RTTIME soft=¾ hard)
+  │                                                       sched_setaffinity (P or E cores) · nice
+  │                                                       unshare(USER|IPC[|NET]) + uid/gid map
+  │                                                       PR_SET_NO_NEW_PRIVS
+  │                                                       Landlock: fs paths, TCP ports, scopes
+  │                                                       seccomp filter
+  │                                                       execve(binary)  (same pid)
+  │◀── Hello{pid} over FROST_CTL_FD ─────────────────────  fb-client::Frost::connect()
+  │ lane registered with the dispatcher (priority, budget, max_inflight, keep_warm)
+  │ watchdog (RSS/footprint), reaper (wait4), control thread, sched broker thread
+  └─ report: exit, jobs, gpu ms, cpu ms, peak MiB, rt demotions, killed_for
+```
+
+Inherited fds and environment a capsule sees: `FROST_ARENA_FD`, `FROST_ARENA_DATA_FD`,
+`FROST_CTL_FD`, `FROST_SCHED_FD`, `FROST_RAW_FDS` (if granted), plus pass-through of
+`VK_*`, `MESA_*`, `LP_*`, `FROST_*` tuning variables. `frostd profile cap.toml` prints the
+exact policy a manifest produces (Landlock paths and ports, seccomp rules, namespaces).
+
+### Network sandbox and raw sockets
+
+Network-facing security and crypto services need three things the original all-or-nothing
+switch didn't give: outbound access to specific services, a listening port, and (for
+scanners / packet tools) raw sockets. All three are now declared in the manifest and
+enforced by the kernel:
+
+```toml
+[sandbox]
+network     = true            # keep the host network namespace (default false = no network)
+tcp_connect = [443, 47100]    # Landlock: connect() only to these TCP ports
+tcp_bind    = [47100]         # Landlock: bind() only these TCP ports
+raw_sockets = ["ip4-icmp"]    # brokered raw sockets (requires network = true; see below)
+```
+
+* **TCP port allowlists** use Landlock's network rules (`LANDLOCK_RULE_NET_PORT`, ABI ≥ 4).
+  Omitting `tcp_connect` / `tcp_bind` leaves that direction unrestricted (when
+  `network = true`); an empty list denies it. If the kernel's Landlock ABI is older than 4
+  and a list is set, the launch **fails closed** rather than run unrestricted. UDP is not
+  covered by Landlock (it has no UDP rules); the namespace switch is the UDP control.
+  Note that a server bound to an ephemeral port can't be reached under a connect allowlist,
+  so give such services a fixed port (`net-crypto --tcp-port 47100`).
+  On macOS the same fields become Seatbelt `network-outbound (remote tcp "*:P")` and
+  `network-bind`/`network-inbound (local tcp "*:P")` rules.
+* **Raw sockets** (`ip4-tcp`, `ip4-udp`, `ip4-icmp`, `ip4-raw`, `ip6-tcp`, `ip6-udp`,
+  `ip6-icmp`, `packet`) require `CAP_NET_RAW`, which a capsule never has: it runs in its own
+  user namespace with `NO_NEW_PRIVS`, and seccomp blocks capability games. Instead **frostd
+  opens them** before the fork and passes them as inherited fds; the capsule finds them in
+  `FROST_RAW_FDS` (`name=fd,…`, helper `fb_core::proto::raw_socket_fd(name)`). The capsule
+  can use exactly the sockets it declared and can't open any others. frostd needs the
+  capability once: `sudo setcap cap_net_raw=ep "$(command -v frostd)"`; without it the
+  launch fails with that instruction instead of silently degrading. Unprivileged ICMP
+  "ping" sockets (`SOCK_DGRAM`/`IPPROTO_ICMP`) work without any of this when
+  `net.ipv4.ping_group_range` allows the user.
+* `capsules/net-crypto-sealed.toml` runs the same binary with `network = false` and
+  `--expect-sealed`, asserting that TCP, UDP and external connects all fail.
+
+### Real-time scheduling and the RLIMIT_RTTIME watchdog
+
+A capsule thread asks for real time with `Frost::enter_realtime()`; frostd validates the
+request (thread belongs to the capsule, parameters consistent, within `cpu.realtime`) and
+applies the best policy available: `SCHED_DEADLINE`, else `SCHED_FIFO`, else rtkit
+(`SCHED_RR | SCHED_RESET_ON_FORK`, which unprivileged desktops grant).
+
+The kernel bounds every RT thread with `RLIMIT_RTTIME`: CPU time consumed without blocking.
+Busy-polling network loops (the lowest-latency way to serve a socket) never block, so with
+the original setup they were **SIGKILLed** when they hit the limit. The kernel's behaviour:
+at the soft limit it sends `SIGXCPU` *and raises the process-wide soft limit by one second*;
+at the hard limit it sends `SIGKILL`. fb-core (`sched/linux.rs`) turns that into graceful
+degradation:
+
+1. The soft limit is set to ¾ of the hard limit (`rttime_soft_us`), leaving headroom.
+2. `set_realtime` installs a `SIGXCPU` handler (only if the signal is still `SIG_DFL`, so it
+   never overrides an application's own) and registers the thread id in a fixed table
+   (`RT_TIDS`, 64 slots; async-signal-safe).
+3. On `SIGXCPU` the handler (async-signal-safe only: raw syscalls, `/proc/self/task/<tid>/stat`
+   reads) **demotes** the signalled thread to `SCHED_OTHER` (keeping `RESET_ON_FORK`, which an
+   unprivileged thread can't clear), demotes every registered RT thread that is currently
+   runnable (state `R`), **restores the soft limit** the kernel just raised, counts the
+   demotion (`rt_demotions()`) and writes one line to stderr.
+4. The thread keeps running at normal priority; the latency-critical loop still works, it
+   just stops starving the rest of the system. Re-enter real time later if wanted.
+
+Measured: an 80,000-iteration busy-poll that used to die with SIGKILL now finishes (exit 0)
+after 2 demotions; the net-crypto capsule reports 1 demotion during its spin benchmarks.
+
+### The Vulkan GPU plane (`fb-gpu/src/vulkan.rs`)
+
+**Device and memory.** One `VkDevice` per broker process; a single queue (guarded by a
+mutex) shared by all lanes, with per-lane `GpuQueue`s that own their own command pools.
+Memory type 0 on Apple GPUs is `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`,
+so arenas, `fb-cuda` buffers and the completion words are all read by the CPU zero-copy at
+full cache speed. Buffers are created with storage, transfer and vertex-buffer usage.
+
+**Kernel compilation.** GLSL → naga front end → **IR fix-ups** → validation → bounds-check
+policy (`ReadZeroSkipWrite`) → SPIR-V. One fix-up matters for correctness:
+`fix_workgroup_barriers` rewrites every control/memory barrier that has workgroup scope so
+it no longer also carries the subgroup flag. naga 31 lowers GLSL `barrier()` to
+`Barrier::all()`, which includes `SUB_GROUP`, and its SPIR-V back end then emits the barrier
+with *subgroup* execution scope — so `__syncthreads()` only synchronized 32 threads, and every
+shared-memory kernel with a block larger than a subgroup raced (softmax and GEMM gave wrong
+answers at block ≥ 64). This had looked like a Gravity driver bug; it was in the toolchain.
+
+**Submission slots.** Each `GpuQueue` keeps a free list of slots `{command pool, command
+buffer, fence, timestamp query pool, 16-byte completion word, epoch}`. `begin()` resets the
+pool and records a barrier ordering this submission after all earlier ones (CUDA-stream
+semantics). Slots are created on demand, so the pool grows to the real in-flight depth.
+
+**Completion word (the latency fix).** On Gravity the kernel signals fences ~150–250 µs after
+the GPU has actually finished, which put a ~280 µs floor under every launch. Every
+submission now ends with:
+
+```
+barrier(ALL_COMMANDS → TRANSFER | HOST, HOST_READ)
+vkCmdFillBuffer(sig, 0, 4, ++epoch)        // completion word, ordered after all work
+barrier(TRANSFER → HOST)
+```
+
+`InFlight` then completes when the word equals its epoch:
+
+| call        | behaviour |
+|-------------|-----------|
+| `spin()`    | poll the word with a gentle back-off (32× `spin_loop`, ~100–200 ns; hammering the line the GPU is about to write measurably delays it on unified memory), check the fence every 64 polls for errors, bounded by `FROST_VK_TIMEOUT_MS` |
+| `wait()`    | spin like that for up to `FROST_VK_SPIN_US` (default 2000 µs), then block in `vkWaitForFences`. Short jobs (inference steps, crypto batches) finish inside the window; long jobs stop burning a core |
+| `is_done()` | non-blocking, for the dispatcher's poll loop: reads the word every call, asks the kernel for the fence (an ioctl) only every 64th call |
+
+Because the work is finished when the word lands but the kernel may not have signalled the
+fence yet, `done()` moves such slots (with the buffers and render target they reference) to a
+**retiring list**; `take_slot()` reaps signalled ones back to the free list, and dropping a
+`GpuQueue` waits for them. Nothing is reused while the kernel still considers it busy.
+
+**Keep-warm.** An idle Apple GPU drops its clocks, so the first job after a pause runs slowly
+(batch-1 GPU latency through the broker ~600–700 µs cold vs ~330 µs warm). The dispatcher can
+submit a tiny job every `keepwarm_us` (default 1000 µs) on its own queue. It is enabled per
+lane with `gpu.keep_warm = true` (or for everything with `frostd run --keepwarm-us N`), runs
+only while such a lane exists, and no longer pins the dispatcher in a spin loop: between
+pulses it parks on the doorbell futex until the next pulse is due.
+
+**Render plane.** The graphics pipeline uses fixed-function vertex input (one binding,
+48-byte `GVertex`: color, position, center, radius) bound at the arena offset the capsule
+named, after the daemon bounds-checked it. Two driver quirks are handled explicitly:
+
+* **Y orientation.** Gravity rasterizes clip space upside down. At startup
+  `calibrate_render()` draws a triangle into the top rows of a 16×16 target and reads it
+  back; the result (`ysign` = ±1) is passed to the vertex shader in its push constants
+  (`[w, h, ysign, 0]`). Every frame is then correct on any driver (`render_y_flipped()`
+  reports what was found). This was the cause of the self-test's "render" failure.
+* **Frame serialization.** On Gravity a frame queued behind another starts only when the
+  kernel retires the previous job — the same ~150–300 µs delay as the late fence. Measured:
+  four frames in flight ran at 2,000 fps, one at a time at 4,600 fps. `serialize_render()`
+  (default on for Gravity/Honeykrisp/Asahi drivers, `FROST_VK_RENDER_SERIAL=0|1` overrides)
+  makes the dispatcher hold a frame until its lane's earlier GPU work is done, then submit it
+  the moment the completion word lands. Compute batches don't pay this penalty (double
+  buffering gives 705 k jobs/s vs 402 k with one in flight), so they stay pipelined.
+
+**Safety valves** (motivated by the M4 bring-up hang, see `deploy/linux/README.md`):
+timestamps off by default on hardware (`FROST_VK_TIMESTAMPS`), every wait bounded
+(`FROST_VK_TIMEOUT_MS`), a hung submission's slot is leaked rather than reused, automatic
+fallback to llvmpipe if the hardware device fails to initialize, and `frostd gpu-selftest`
+(noop → vadd → shared-memory GEMV → SHA-256 → custom kernel → render → timestamps, each in a
+disposable child with a timeout).
+
 Oversized jobs: on a device whose `maxStorageBufferRange` is smaller than an argument
 (llvmpipe: 128 MiB), splittable built-ins are split into in-range dispatches automatically.
 Other kernels get `BadArgs`.
 
-Experimental drivers: see `deploy/linux/README.md` for the M4 bring-up hang and the
-safety valves it motivated (`FROST_VK_TIMESTAMPS`, `FROST_VK_TIMEOUT_MS`,
-`FROST_VK_DEVICE`, `frostd gpu-selftest`).
+### `fb-cuda` on Linux
+
+```
+ CUDA-C source ──translate.rs──▶ GLSL compute (one per kernel × block shape, cached)
+                                   │ __shared__ hoisted to workgroup scope
+                                   │   (multi-dim arrays: dimensions reversed, see below)
+                                   │ __syncthreads() → barrier() (+ workgroup-scope fix-up)
+                                   ▼
+                     fb-gpu compile_glsl → SPIR-V pipeline
+ cuLaunchKernel / <<<>>>  ──▶ record {kernel, bindings, push constants, grid}
+                                   │  (stream recording, up to 256 launches)
+ cuMemcpy* / cuStreamSynchronize / sgemm / 256 records ──▶ flush: encode all into ONE
+                                   command buffer, ordered by barriers, one submit
+```
+
+* **Memory.** `cuMemAlloc` returns host-visible device memory; a `DevicePtr` is the host
+  address of the mapping, so host↔device copies are `memcpy`s and the CPU can operate on
+  device buffers in place (the NEON GEMM does). Freed buffers go to a bounded reuse pool.
+* **Stream recording (launch latency).** A synchronous submit per launch cost ~280 µs (late
+  fence) and later ~60 µs (completion word: one GPU round trip). Launches are now *recorded*
+  and flushed as one batch at the next synchronization point: a memcpy that touches device
+  memory, `cuCtxSynchronize`/`cuStreamSynchronize`, a CPU GEMM, or 256 pending launches.
+  Order is preserved (each recorded dispatch is separated by a barrier), so CUDA stream
+  semantics hold — `tests/gemm.rs::stream_orders_launches_and_host_copies` checks 1,000
+  dependent launches followed by a host read. Async launch cost: **2.4 µs**. Disable with
+  `FROST_CUDA_STREAM=0` (or `set_streaming(false)`) to get one submit per launch.
+* **Translation fix for 2-D shared arrays.** naga builds `float t[a][b]` with its dimensions
+  reversed, so a CUDA tile like `__shared__ float tile[32][33]` indexed out of range and read
+  zeros. The translator emits the dimensions in the order naga expects
+  (`naga_array_dims`); covered by `tests/classical.rs::shared_2d_tile_transpose` and a
+  translator unit test.
+
+### GEMM engines
+
+`sgemm` (and `cublasSgemm`, which rides the same path) has two engines on Linux and an
+`Auto` policy measured on the M4:
+
+* **GPU: register-blocked kernel** (`gemm_rb_glsl`, generated per micro-tile size). 256
+  threads (16×16) own a `16·TM`-square C tile; each thread computes a TM×TM block with
+  strided rows/columns so shared-memory reads are conflict-free and global stores coalesce;
+  K advances in BK-deep slabs through 1-D shared arrays (`As`, `Bs`); accumulators are named
+  scalars (`c{i}_{j}`), never a dynamically indexed local array (scratch memory read back
+  zeros on Gravity). TM = 8 (128×128 tiles, BK 8) when m, n ≥ 256, else TM = 4 (64×64,
+  BK 16); `FROST_GEMM_TM` forces one. 4096³ in ~270 ms (**~510 GFLOP/s**, was 70).
+* **CPU: NEON** (`fb-cuda/src/neon.rs`). A persistent thread pool (`FROST_CPU_THREADS`,
+  default all cores; workers spin 200 µs then park on a condvar, tasks handed out by an
+  atomic counter) runs either
+  * `small_m` for decode-shaped products (m ≤ 8): 64-column tasks, a 16-accumulator GEMV for
+    m = 1, 4-row tiles otherwise — bandwidth-bound, ~67 GB/s for 1×4096×4096; or
+  * `blocked` for everything else: K blocked by 384, B packed into 12-wide panels, A into
+    8-row strips, an 8×12 micro-kernel on `vfmaq_laneq_f32`. **577 GFLOP/s** on 10 cores,
+    4096³ in 379 ms on the 4 P-cores.
+* **`Auto`** (`gemm_on_cpu`): CPU when m ≤ 8 (decode / GEMV: the GPU round trip costs more
+  than the whole product) or when 2·m·n·k ≤ `FROST_GEMM_CPU_MAX_FLOP` (default 3·10⁸ ≈
+  512³: NEON finishes before a GPU submission returns). Larger products go to the GPU, which
+  beats the P-cores from ~1024³ up and leaves the CPU to latency-critical threads. Pending
+  GPU launches are flushed before a CPU GEMM so ordering is preserved.
+  `set_gemm_backend(Gpu | Cpu | Auto)` overrides.
+
+### Running AI models
+
+What the measurements say about placing an inference workload (`workloads/src/bin/cuda-ai.rs`
+runs all of these inside a sandboxed `gpu_direct` capsule):
+
+| Phase | Best engine | Why |
+|---|---|---|
+| Decode (batch 1, one token) | **NEON on P-cores** — 170 µs per transformer block (d512, 8 heads, ctx 256, FFN 2048) on 4 threads | it's a chain of GEMVs: bandwidth-bound, and a CPU pass beats a GPU round trip |
+| Decode on the GPU | 362 µs per block at block size 128 (was 1,391 µs before the fixes) | use when the CPU is needed for other work; coalesced GEMV (32 lanes per row) and stream recording keep it to ~one round trip |
+| Prefill / batched GEMM | **GPU** above ~512³ | compute-bound; 440–510 GFLOP/s, CPU stays free |
+| Softmax / normalization | GPU at block 64 (~153 µs for 512×1000) | barrier fix makes any block size correct |
+
+Put the decode loop on `cpu.class = "performance"` (P-cores) and size `FROST_CPU_THREADS` to
+the P-core count when a latency-critical thread shares the machine; give the capsule
+`gpu.keep_warm = true` if it submits sporadically.
+
+### Low-latency networking and crypto
+
+`workloads/src/bin/net-crypto.rs` (capsules `net-crypto.toml`, `net-crypto-sealed.toml`)
+models a security/crypto service: authenticated request/response over TCP and UDP,
+HMAC-SHA256 and ChaCha20 (RFC 4231 / RFC 8439 vectors checked at startup, NEON 4-way ChaCha20
+checked against scalar), external connects, socket capability probing, bulk crypto, and GPU
+hashing offload.
+
+* **Hardware SHA-256.** The workspace builds `sha2` with the `asm` feature, which on aarch64
+  selects the ARMv8 SHA-256 instructions: **2.6 GB/s per thread** (was 317 MB/s portable),
+  ~8 GB/s on 4 threads, 17 GB/s on 10; HMAC-SHA256 of a 64-byte message **117 ns** (was
+  530 ns). This was the "ARM latency problem": the portable code path.
+* **ChaCha20** with NEON (4 blocks in parallel, `vtrn` transposes): 1.58 GB/s per thread.
+* **CPU beats GPU for hashing** at every batch size once the CPU uses its SHA instructions
+  (65,536 messages: 2.7 ms on one CPU thread vs 3.1 ms GPU; 1 message: 0.9 µs vs 330 µs).
+  The GPU `sha256_batch` kernel stays for offloading when every CPU core is busy.
+* **Loopback RTT inside a capsule** (20,000 round trips, RT thread): TCP authenticated
+  6.6 µs p50 / 7.3 µs p99; busy-polled TCP 4.5 / 5.3 µs; busy-polled UDP **3.25 / 3.5 µs**.
+  Busy-poll loops survive the RTTIME limit thanks to the watchdog above.
+
+### Resource management
+
+Every resource a capsule can consume has a declared cap and an enforcing mechanism:
+
+| Resource | Cap (manifest) | Enforcement |
+|---|---|---|
+| CPU cores | `cpu.class` | affinity to P- or E-cores, nice for background |
+| CPU real time | `cpu.realtime {period, computation, constraint}` | frostd-brokered grant; `RLIMIT_RTTIME` soft (demote) / hard (kill) |
+| Memory | `memory.limit_mb` | footprint watchdog (2 ms) SIGKILLs at the limit |
+| CPU time | `cpu.max_cpu_seconds` | `RLIMIT_CPU` |
+| GPU memory | `gpu.arena_mb` | the arena *is* the capsule's GPU memory; total held under `working_set_fraction` |
+| GPU time | `gpu.max_percent` / `gpu_ms_per_sec` | token bucket debited by measured GPU time |
+| GPU occupancy | `gpu.max_inflight` | at most N command buffers in flight (render frames: 1 on Gravity) |
+| GPU priority | `gpu.priority` | higher lanes first; lower lanes' splittable jobs sliced to `slice_us` |
+| GPU clocks | `gpu.keep_warm` | pulses only while a lane asks; dispatcher parks between pulses |
+| CPU threads for GEMM | `FROST_CPU_THREADS` | NEON pool size; workers park after 200 µs idle |
+| Waiting cores | `FROST_VK_SPIN_US` | spin budget before sleeping in the driver |
+| Network | `sandbox.network`, `tcp_connect`, `tcp_bind`, `raw_sockets` | netns, Landlock ports, brokered fds |
+| Filesystem | `sandbox.read`, `sandbox.write` | Landlock |
+
+### Reference
+
+**Manifest fields added for Linux / these workloads** (all optional):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `sandbox.network` | `false` | keep the host network namespace |
+| `sandbox.tcp_connect` | unrestricted | TCP ports the capsule may connect to (Landlock ABI ≥ 4; `[]` = none) |
+| `sandbox.tcp_bind` | unrestricted | TCP ports the capsule may bind (`[]` = none) |
+| `sandbox.raw_sockets` | `[]` | (requires `network = true`) raw socket kinds frostd opens and passes in (`ip4-tcp`, `ip4-udp`, `ip4-icmp`, `ip4-raw`, `ip6-tcp`, `ip6-udp`, `ip6-icmp`, `packet`) |
+| `sandbox.gpu_direct` | `false` | let the capsule open `/dev/dri` itself (for `fb-cuda` in-process) |
+| `gpu.keep_warm` | `false` | keep GPU clocks up while this capsule runs |
+| `gpu.max_inflight` | 8 | command buffers in flight |
+
+**Environment variables:**
+
+| Variable | Default | Effect |
+|---|---|---|
+| `FROST_VK_DEVICE` | hardware first | device name substring or index; `cpu` = llvmpipe |
+| `FROST_VK_TIMESTAMPS` | off on hardware | GPU timestamp queries for `gpu_ns` |
+| `FROST_VK_TIMEOUT_MS` | 60000 | bound on every GPU wait |
+| `FROST_VK_ARENA` | `dmabuf` | `dmabuf` / `host` arena sharing |
+| `FROST_VK_SPIN_US` | 2000 | spin on the completion word before blocking on the fence |
+| `FROST_VK_RENDER_SERIAL` | auto (on for Gravity/Honeykrisp/Asahi) | submit render frames one at a time |
+| `FROST_CUDA_STREAM` | 1 | `0` = one submit per launch (no recording) |
+| `FROST_GEMM_CPU_MAX_FLOP` | 3e8 | `Auto` GEMM CPU/GPU crossover |
+| `FROST_GEMM_TM` | auto | force GPU GEMM micro-tile 4 or 8 |
+| `FROST_CPU_THREADS` | all cores | NEON GEMM pool size |
+| `FROST_RAW_FDS` | set by frostd | `name=fd,…` of brokered raw sockets (read-only for capsules) |
+
+**frostd commands:** `run [--json] [--quiet] [--isolate] [--keepwarm-us N] caps…`, `serve`,
+`ctl {launch,ps,kill,shutdown}`, `info`, `profile cap.toml`, `gpu-selftest`,
+`bench-direct [--sha256 N]` (the same GPU jobs without a broker, for comparison).
+
+### Measured on Linux (Mac mini M4, Gravity kernel 7.3, Mesa 26.3 Gravity Vulkan)
+
+| Metric | Before these fixes | Now |
+|---|---|---|
+| GPU noop round trip through the broker (p50) | 286 µs | **58 µs** |
+| Pipelined dispatch throughput | 396 k jobs/s | **681–742 k jobs/s** |
+| `fb-cuda` async launch | 277 µs | **2.4 µs** |
+| `fb-cuda` launch + sync (p50) | 278 µs | **63 µs** |
+| Shared-memory kernels at block ≥ 64 | wrong results | correct at every block size |
+| GPU SGEMM 4096³ | 70 GFLOP/s, wrong beyond the first tile | **~510 GFLOP/s**, verified |
+| CPU SGEMM | naive | **577 GFLOP/s** NEON (10 cores) |
+| Transformer block decode (d512) | 1,391 µs GPU | **362 µs GPU / 170 µs NEON** |
+| SHA-256 per thread | 317 MB/s | **2.6 GB/s** |
+| HMAC-SHA256, 64 B | 530 ns | **117 ns** |
+| Busy-poll RT thread past RTTIME | SIGKILL | demoted, keeps running |
+| Network policy | all or nothing | TCP port allowlists + brokered raw sockets |
+| `gpu-selftest` render stage | fail (blank/flipped) | **ok** (Y calibrated) |
+| `gravity` 854×480, 16 balls, depth 1 / 4 | ~1,600 / 2,000 fps | **~5,000 / ~4,800 fps** |
+| Loopback UDP busy-poll RTT | — | 3.25 µs p50, 3.5 µs p99 |
+
+All suites pass on the host (`--test-threads=1`): fb-core 8, fb-capsule 3, fb-gpu 8,
+fb-cuda 30 (lib 4, classical 6, gemm 8, quantum 9, abi 2, sample 1), workloads e2e 17.
+
+### Root causes found while making this work
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| softmax/GEMM wrong at block ≥ 64 | naga emits GLSL `barrier()` with subgroup execution scope | `fix_workgroup_barriers` IR pass |
+| GEMM returned 0 past the first sub-tile | naga reverses multi-dimensional array dimensions | 1-D shared arrays in generated kernels; translator reverses CUDA `__shared__` dims |
+| ~280 µs per GPU job | Gravity signals fences ~150–250 µs late | completion word + retiring list |
+| Pipelined frames slower than serial | queued jobs start only after the kernel retires the previous one | `serialize_render` for frames; compute stays double-buffered |
+| Render self-test blank | Gravity rasterizes Y upside down | startup calibration probe, `ysign` push constant |
+| First job after idle slow | GPU clock ramp-down | opt-in keep-warm that parks between pulses |
+| Busy-poll threads SIGKILLed | `RLIMIT_RTTIME` hard limit | ¾ soft limit + SIGXCPU demotion watchdog |
+| Slow SHA-256 on ARM | portable `sha2` code path | `sha2` `asm` feature (ARMv8 SHA instructions) |
+| Capsule couldn't reach one service without full network | binary network switch | Landlock TCP port rules, brokered raw sockets |
+
+Experimental drivers: see `deploy/linux/README.md` for the M4 bring-up hang and the safety
+valves it motivated.

@@ -204,14 +204,151 @@ pub fn rttime_limit_us() -> u64 {
     crate::rtkit::rttime_usec_max().unwrap_or(200_000)
 }
 
+/// Soft RLIMIT_RTTIME for a hard limit: ¾ of it. At the soft limit the kernel sends
+/// SIGXCPU (which [`set_realtime`] turns into a demotion to SCHED_OTHER). Only at the hard
+/// limit does it send SIGKILL, and a demoted thread no longer accrues RT time. With
+/// soft == hard, a busy-polling RT thread was killed without warning after 200 ms.
+pub fn rttime_soft_us(hard: u64) -> u64 {
+    hard / 4 * 3
+}
+
 fn ensure_rttime_limit() {
     let lim = rttime_limit_us();
     let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut cur) };
     if cur.rlim_max == libc::RLIM_INFINITY || cur.rlim_max > lim {
-        let rl = libc::rlimit { rlim_cur: lim, rlim_max: lim };
+        let rl = libc::rlimit { rlim_cur: rttime_soft_us(lim), rlim_max: lim };
         unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &rl) };
     }
+}
+
+// ---- RT watchdog: demote instead of die ---------------------------------------------------
+
+const MAX_RT_TIDS: usize = 64;
+static RT_TIDS: [std::sync::atomic::AtomicI32; MAX_RT_TIDS] = [const { std::sync::atomic::AtomicI32::new(0) }; MAX_RT_TIDS];
+static RT_DEMOTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a real-time thread of this process overran RLIMIT_RTTIME's soft limit
+/// and was demoted to SCHED_OTHER (it keeps running at normal priority).
+pub fn rt_demotions() -> u64 {
+    RT_DEMOTIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn register_rt_tid(tid: i32) {
+    use std::sync::atomic::Ordering;
+    if RT_TIDS.iter().any(|t| t.load(Ordering::Relaxed) == tid) {
+        return;
+    }
+    for t in RT_TIDS.iter() {
+        if t.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+fn is_rt(tid: i32) -> bool {
+    let p = unsafe { libc::sched_getscheduler(tid) } & !libc::SCHED_RESET_ON_FORK;
+    p == libc::SCHED_FIFO || p == libc::SCHED_RR || p == 6
+}
+
+fn demote(tid: i32) -> bool {
+    if !is_rt(tid) {
+        return false;
+    }
+    // rtkit grants SCHED_RR | SCHED_RESET_ON_FORK, and an unprivileged thread may not
+    // clear RESET_ON_FORK: keep the flag, or the demotion fails with EPERM.
+    let param = libc::sched_param { sched_priority: 0 };
+    unsafe {
+        libc::sched_setscheduler(tid, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, &param) == 0
+            || libc::sched_setscheduler(tid, libc::SCHED_OTHER, &param) == 0
+    }
+}
+
+/// SIGXCPU handler (async-signal-safe: only syscalls and atomics). The kernel raises the
+/// RTTIME SIGXCPU in the context of the overrunning thread, so that thread is demoted
+/// first; if the handler runs elsewhere (or the signal came from another thread), every
+/// registered RT thread that is still RT is demoted.
+extern "C" fn on_sigxcpu(_sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let me = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let mut any = demote(me);
+    // SIGXCPU is a standard signal: two spinners overrunning together raise one pending
+    // signal. So also demote every registered RT thread that is running right now; one
+    // that blocks as it should is almost never runnable at this instant, a spinner always is.
+    for t in RT_TIDS.iter() {
+        let tid = t.load(Ordering::Relaxed);
+        if tid != 0 && tid != me && thread_state(tid) == b'R' && demote(tid) {
+            any = true;
+        }
+    }
+    // The kernel answers a soft-limit overrun by raising the *process-wide* soft limit
+    // by one second (posix-cpu-timers: `soft += USEC_PER_SEC`), which puts it past the
+    // hard limit, so a second spinning thread would get no SIGXCPU of its own and be
+    // killed. Put the soft limit back.
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut rl) } == 0 && rl.rlim_max != libc::RLIM_INFINITY {
+        rl.rlim_cur = rttime_soft_us(rl.rlim_max);
+        unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &rl) };
+    }
+    if any {
+        RT_DEMOTIONS.fetch_add(1, Ordering::Relaxed);
+        let msg = b"fb-core: real-time thread hit the RLIMIT_RTTIME soft limit (ran without blocking); demoted to SCHED_OTHER\n";
+        unsafe { libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    }
+}
+
+/// Scheduler state letter of a thread of this process from `/proc/self/task/<tid>/stat`
+/// (async-signal-safe: stack buffers, open/read/close only). 0 if unreadable.
+fn thread_state(tid: i32) -> u8 {
+    let mut path = [0u8; 48];
+    let prefix = b"/proc/self/task/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut digits = [0u8; 12];
+    let (mut n, mut v) = (0, tid as u32);
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut i = prefix.len();
+    for d in digits[..n].iter().rev() {
+        path[i] = *d;
+        i += 1;
+    }
+    path[i..i + 5].copy_from_slice(b"/stat");
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 256];
+    let r = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe { libc::close(fd) };
+    if r <= 0 {
+        return 0;
+    }
+    let b = &buf[..r as usize];
+    match b.iter().rposition(|&c| c == b')') {
+        Some(p) if p + 2 < b.len() => b[p + 2],
+        _ => 0,
+    }
+}
+
+/// Install the SIGXCPU demotion handler once, unless the application has its own.
+fn install_rt_watchdog() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGXCPU, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_sigxcpu as extern "C" fn(libc::c_int) as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGXCPU, &sa, std::ptr::null_mut());
+        }
+    });
 }
 
 /// Ask the broker (outside the sandbox) to make `tid` real-time. `None` if not in a capsule.
@@ -250,8 +387,14 @@ fn broker_request(tid: i32, period_ns: u64, computation_ns: u64, constraint_ns: 
 ///
 /// SCHED_DEADLINE honours all three exactly. Under SCHED_FIFO the budget is enforced
 /// coarsely by RLIMIT_RTTIME instead, so be honest either way.
+///
+/// A thread that then runs longer than the soft RLIMIT_RTTIME without blocking (a
+/// busy-poll loop, for instance) is demoted to SCHED_OTHER by a SIGXCPU handler installed
+/// here, instead of the whole process being killed at the hard limit. See [`rt_demotions`].
 pub fn set_realtime(period_ns: u64, computation_ns: u64, constraint_ns: u64) -> Result<()> {
     let tid = gettid();
+    install_rt_watchdog();
+    register_rt_tid(tid);
     if try_deadline(0, period_ns, computation_ns, constraint_ns).is_ok() {
         return Ok(());
     }
@@ -327,7 +470,8 @@ mod tests {
         assert!(p >= 1);
         let f = phys_footprint(std::process::id() as i32).unwrap();
         assert!(f > 0);
-        let v = vec![1u8; 64 << 20];
+        // black_box: in release builds an unused vec! is optimized away entirely.
+        let v = std::hint::black_box(vec![1u8; 64 << 20]);
         let f2 = phys_footprint(std::process::id() as i32).unwrap();
         assert!(f2 >= f + (60 << 20), "{f} -> {f2}");
         drop(v);

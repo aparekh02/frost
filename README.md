@@ -61,7 +61,21 @@ are confined with unprivileged user/net/IPC namespaces, Landlock and seccomp. In
 Metal, the GPU is driven through Vulkan (Honeykrisp on Apple GPUs, any Mesa or vendor
 driver, llvmpipe as fallback) with GLSL kernels compiled in-process. `fb-cuda` translates
 CUDA-C to GLSL and builds as `libfb_cuda.so`. See **[deploy/linux/](deploy/linux/README.md)**
-and ARCHITECTURE.md § "Linux port".
+and ARCHITECTURE.md § "Linux port", which documents the whole Linux stack: sandbox, TCP port
+allowlists and brokered raw sockets, the RTTIME demotion watchdog, the Vulkan GPU plane
+(completion word, keep-warm, render calibration), `fb-cuda` stream recording, the GPU/NEON
+GEMM engines, and guidance for AI inference and low-latency network/crypto capsules.
+
+On a Mac mini M4 (Gravity kernel 7.3): GPU round trip through the broker **58 µs p50**,
+async CUDA launch **2.4 µs**, SGEMM ~510 GFLOP/s GPU / 577 GFLOP/s NEON, a d512 transformer
+block decodes in **170 µs** (NEON) / 362 µs (GPU), SHA-256 **2.6 GB/s per thread**
+(ARMv8 SHA instructions), loopback UDP busy-poll RTT **3.25 µs p50** inside a capsule.
+
+```bash
+./target/release/frostd run capsules/cuda-ai.toml            # AI: launches, softmax, GEMM, decode
+./target/release/frostd run capsules/net-crypto.toml         # TCP/UDP RTT, HMAC/ChaCha20, port allowlist
+./target/release/frostd run capsules/net-crypto-sealed.toml  # same binary, network sealed off
+```
 
 ```bash
 deploy/linux/build.sh --release        # uses a toolbox if the host has no C toolchain
@@ -161,7 +175,7 @@ End-to-end results from that run:
 | `priority_slicing_protects_latency` | high-prio p90 under a GPU flood: **6,823 µs → 152 µs** |
 | `gravity_renders_frames` | sandboxed game renders on the GPU (both render + compute paths); deterministic (checksum reproducible), **> 120 fps** |
 | `gravity_hardware_render_beats_compute` | the hardware rasterizer spends less GPU time per frame than the compute software rasterizer |
-| `gravity_pipelining_raises_throughput` | `--depth 4` (multi-buffered, pipelined) raises fps >1.5× over depth 1, frames byte-identical |
+| `gravity_pipelining_keeps_throughput` | `--depth 4` (multi-buffered, pipelined) keeps at least depth-1 fps (macOS: >5×), frames byte-identical |
 | `realtime_policy_bounds_jitter` | p99 wake lateness under 14 CPU hogs: **14,620 µs → 3.5 µs**, 0 misses |
 
 ## Benchmark results

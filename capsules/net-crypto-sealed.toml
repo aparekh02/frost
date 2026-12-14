@@ -1,0 +1,8 @@
+# Same workload with network = false: it must NOT be able to open sockets that reach anywhere.
+name = "net-crypto-sealed"
+exec = "../target/release/net-crypto"
+args = ["--iters", "200", "--expect-sealed"]
+[cpu]
+class = "performance"
+[gpu]
+arena_mb = 1

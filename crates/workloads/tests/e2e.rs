@@ -177,9 +177,13 @@ fn gravity_renders_frames() {
 }
 
 #[test]
-fn gravity_pipelining_raises_throughput() {
-    // Multi-buffered (pipelined) frames overlap on the GPU, so throughput rises sharply with
-    // depth — and the rendered frames stay byte-identical (no buffer reuse corruption).
+fn gravity_pipelining_keeps_throughput() {
+    // Multi-buffered (pipelined) frames let the capsule build frame N+1 while the GPU draws
+    // frame N. Throughput must not drop with depth and the rendered frames must stay
+    // byte-identical (no buffer-reuse corruption). (It used to rise >1.5x, but only because
+    // depth 1 waited on the late kernel fence; with the completion word depth 1 is
+    // GPU-bound, and on Gravity the dispatcher serializes frames on the hardware queue —
+    // see `Gpu::serialize_render`.)
     let cap = |depth: u32| format!(
         "name = \"g\"\nargs = [\"--frames\", \"600\", \"--balls\", \"16\", \"--spin\", \"--depth\", \"{depth}\"]\n[cpu]\nclass = \"performance\"\n[gpu]\narena_mb = 64\npriority = 50"
     );
@@ -189,7 +193,7 @@ fn gravity_pipelining_raises_throughput() {
     println!("gravity fps: depth 1 = {f1:.0}, depth 4 = {f4:.0}");
     assert_eq!(a.report("g")["exit"], 0);
     assert_eq!(b.report("g")["exit"], 0);
-    assert!(f4 > f1 * 1.5, "pipelining should raise throughput: {f1:.0} -> {f4:.0}");
+    assert!(f4 > f1 * 0.85, "pipelining must not cost throughput: {f1:.0} -> {f4:.0}");
     assert_eq!(a.result("gravity")["checksum"], b.result("gravity")["checksum"], "pipelining corrupted frames");
 }
 

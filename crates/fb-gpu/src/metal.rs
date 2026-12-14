@@ -122,6 +122,11 @@ impl Gpu {
         Ok(state)
     }
 
+    /// Metal pipelines queued frames without a submission penalty (see the Vulkan backend).
+    pub fn serialize_render(&self) -> bool {
+        false
+    }
+
     pub fn name(&self) -> String {
         self.dev.name().to_string()
     }

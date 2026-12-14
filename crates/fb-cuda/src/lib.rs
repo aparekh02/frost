@@ -38,6 +38,7 @@
 pub mod accel;
 pub mod driver;
 pub mod gemm;
+pub mod neon;
 pub mod quantum;
 pub mod translate;
 

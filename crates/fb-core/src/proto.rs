@@ -18,6 +18,30 @@ pub const ENV_ARENA_DATA_FD: &str = "FROST_ARENA_DATA_FD";
 /// Linux: socketpair over which a sandboxed capsule asks its broker for real-time
 /// scheduling (the broker reaches rtkit; the capsule can't reach D-Bus).
 pub const ENV_SCHED_FD: &str = "FROST_SCHED_FD";
+/// Linux: raw sockets opened by the broker for `sandbox.raw_sockets`, as
+/// `name=fd,name=fd` (e.g. `ip4-tcp=7,packet=8`). See [`raw_socket_fd`].
+pub const ENV_RAW_FDS: &str = "FROST_RAW_FDS";
+
+/// Raw socket kinds a manifest may request in `sandbox.raw_sockets`:
+/// (name, domain, type, protocol). `ip4-raw` is IPPROTO_RAW (send-only, IP_HDRINCL
+/// implied); `packet` is AF_PACKET/ETH_P_ALL (capture every frame, all interfaces).
+#[cfg(target_os = "linux")]
+pub const RAW_SOCKET_KINDS: &[(&str, i32, i32, i32)] = &[
+    ("ip4-tcp", libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP),
+    ("ip4-udp", libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_UDP),
+    ("ip4-icmp", libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP),
+    ("ip4-raw", libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW),
+    ("ip6-tcp", libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_TCP),
+    ("ip6-udp", libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_UDP),
+    ("ip6-icmp", libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_ICMPV6),
+    ("packet", libc::AF_PACKET, libc::SOCK_RAW, (libc::ETH_P_ALL as u16).to_be() as i32),
+];
+
+/// Inside a capsule: the fd of a raw socket the broker opened for `name`, if granted.
+pub fn raw_socket_fd(name: &str) -> Option<i32> {
+    let v = std::env::var(ENV_RAW_FDS).ok()?;
+    v.split(',').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).and_then(|(_, fd)| fd.parse().ok()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]

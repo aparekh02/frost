@@ -50,8 +50,8 @@ fn time_sgemm(rt: &CudaRuntime, backend: GemmBackend, m: usize, n: usize, k: usi
 }
 
 fn bench_gemm(rt: &CudaRuntime) {
-    println!("\n== Matrix multiply (f32)  —  Metal GPU vs ARM/AMX (Accelerate) vs naive CPU ==");
-    println!("{:>10}  {:>10}  {:>10}  {:>11}  {:>12}", "size", "GPU ms", "AMX ms", "naive ms", "auto picks");
+    println!("\n== Matrix multiply (f32)  —  GPU vs ARM CPU (AMX via Accelerate on macOS, NEON on Linux) vs naive CPU ==");
+    println!("{:>10}  {:>10}  {:>10}  {:>11}  {:>12}", "size", "GPU ms", "ARM ms", "naive ms", "auto picks");
     for &sz in &[64usize, 128, 256, 512, 1024, 2048, 3072, 4096] {
         let (m, n, k) = (sz, sz, sz);
         let a = vec![0.01f32; m * k];
@@ -76,7 +76,7 @@ fn bench_gemm(rt: &CudaRuntime) {
             f64::NAN // too slow to bother
         };
 
-        let pick = if amx_ms <= gpu_ms { "AMX" } else { "GPU" };
+        let pick = if amx_ms <= gpu_ms { "ARM" } else { "GPU" };
         println!("{:>10}  {:>10.3}  {:>10.3}  {:>11.3}  {:>12}", format!("{sz}³"), gpu_ms, amx_ms, naive_ms, pick);
         rt.free(da).unwrap();
         rt.free(db).unwrap();

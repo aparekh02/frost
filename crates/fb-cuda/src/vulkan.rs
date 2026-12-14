@@ -8,19 +8,37 @@
 //!   per launch block shape (baked `local_size`, cached).
 //! * `<<<grid, block>>>` → `vkCmdDispatch(grid)` with the block as the workgroup size;
 //!   pointer args are bound as storage buffers at their offset, scalars as push constants.
-//! * Launches are submitted immediately and tracked until [`CudaRuntime::synchronize`]
-//!   (CUDA's default stream); every submission starts with a full compute/transfer barrier,
-//!   so launches observe each other's writes in order.
+//! * Launches are **recorded** into a stream and submitted together, as one command buffer
+//!   with a barrier between dispatches, on [`CudaRuntime::synchronize`] /
+//!   [`CudaRuntime::flush`], when [`STREAM_MAX`] launches are queued, or before any host
+//!   access to device memory (`cudaMemcpy` is stream-ordered in CUDA too). On the Apple
+//!   GPU each submission costs tens of microseconds, so a ten-kernel inference step
+//!   becomes one submission instead of ten. `FROST_CUDA_STREAM=0` submits every launch
+//!   immediately, for overlapping CPU work with a long kernel.
+//! * `sgemm` picks an engine per shape ([`GemmBackend::Auto`]): the NEON CPU kernel in
+//!   [`crate::neon`] for decode-shaped and small products, the register-blocked GPU kernel
+//!   for large ones.
 
 use crate::gemm::GemmBackend;
 use crate::{translate, Arg, DevicePtr, KernelSig};
 use anyhow::{anyhow, bail, Context, Result};
 use fb_gpu::{Gpu, GpuBuffer, GpuQueue, InFlight, Kernel};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_POOL: usize = 64;
+
+/// Most launches recorded before the stream is submitted without waiting.
+pub const STREAM_MAX: usize = 256;
+
+/// One recorded launch.
+struct Rec {
+    k: Arc<Kernel>,
+    binds: Vec<(Arc<GpuBuffer>, u64, u64)>,
+    push: Vec<u8>,
+    groups: [u32; 3],
+}
 
 /// One device shared by every runtime in the process (`cuInit` is idempotent).
 fn device() -> Result<Arc<Gpu>> {
@@ -42,7 +60,10 @@ pub struct CudaRuntime {
     allocs: Mutex<Vec<Allocation>>,
     pool: Mutex<Vec<(usize, Arc<GpuBuffer>)>>,
     pending: Mutex<Vec<InFlight>>,
-    gemm: Mutex<Option<Arc<Kernel>>>,
+    recorded: Mutex<Vec<Rec>>,
+    stream: AtomicBool,
+    /// Compiled register-blocked GEMMs, keyed by micro-tile (4 or 8).
+    gemm: Mutex<HashMap<usize, Arc<Kernel>>>,
     gemm_backend: AtomicU8,
 }
 
@@ -57,7 +78,9 @@ impl CudaRuntime {
             allocs: Mutex::new(Vec::new()),
             pool: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
-            gemm: Mutex::new(None),
+            recorded: Mutex::new(Vec::new()),
+            stream: AtomicBool::new(std::env::var("FROST_CUDA_STREAM").map(|v| v != "0").unwrap_or(true)),
+            gemm: Mutex::new(HashMap::new()),
             gemm_backend: AtomicU8::new(0),
         }))
     }
@@ -142,6 +165,7 @@ impl CudaRuntime {
     /// `dst .. dst+len` must lie inside one live allocation.
     pub unsafe fn memcpy_htod(&self, dst: DevicePtr, src: &[u8]) -> Result<()> {
         self.check_range(dst, src.len())?;
+        self.drain_if_busy()?;
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len());
         Ok(())
     }
@@ -152,6 +176,7 @@ impl CudaRuntime {
     /// `src .. src+dst.len()` must lie inside one live allocation.
     pub unsafe fn memcpy_dtoh(&self, dst: &mut [u8], src: DevicePtr) -> Result<()> {
         self.check_range(src, dst.len())?;
+        self.drain_if_busy()?;
         std::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), dst.len());
         Ok(())
     }
@@ -238,10 +263,56 @@ impl CudaRuntime {
                 _ => bail!("arg {i} ({}) has the wrong kind for `{}`", p.name, sig.name),
             }
         }
-        let refs: Vec<(&GpuBuffer, u64, u64)> = binds.iter().map(|(b, o, l)| (&**b, *o, *l)).collect();
+        self.record(Rec { k, binds, push, groups: grid.map(|v| v.max(1)) })
+    }
+
+    /// Queue one launch on the stream; submit the stream if it is full or streaming is off.
+    fn record(&self, r: Rec) -> Result<()> {
+        let full = {
+            let mut q = self.recorded.lock().unwrap();
+            q.push(r);
+            q.len() >= STREAM_MAX || !self.stream.load(Ordering::Relaxed)
+        };
+        if full {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Submit every recorded launch as one command buffer (without waiting).
+    pub fn flush(&self) -> Result<()> {
+        let recs: Vec<Rec> = std::mem::take(&mut *self.recorded.lock().unwrap());
+        if recs.is_empty() {
+            return Ok(());
+        }
         let mut b = self.gpu.batch_on(&self.queue)?;
-        b.dispatch(&k, &refs, &push, grid.map(|v| v.max(1)))?;
+        for r in &recs {
+            let refs: Vec<(&GpuBuffer, u64, u64)> = r.binds.iter().map(|(b, o, l)| (&**b, *o, *l)).collect();
+            b.dispatch(&r.k, &refs, &r.push, r.groups)?;
+        }
         self.pending.lock().unwrap().push(b.commit());
+        Ok(())
+    }
+
+    /// Recorded or in-flight GPU work exists.
+    fn busy(&self) -> bool {
+        !self.recorded.lock().unwrap().is_empty() || !self.pending.lock().unwrap().is_empty()
+    }
+
+    /// Host access to device memory is ordered after every prior launch.
+    fn drain_if_busy(&self) -> Result<()> {
+        if self.busy() {
+            self.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Submit-immediately mode on (`false`) or recorded streams (`true`, default).
+    pub fn set_streaming(&self, on: bool) -> Result<()> {
+        self.stream.store(on, Ordering::Relaxed);
+        if !on {
+            self.flush()?;
+        }
         Ok(())
     }
 
@@ -253,6 +324,7 @@ impl CudaRuntime {
             return Ok(());
         }
         let Kind::Fixed(k) = &func.entry.kind else { bail!("dispatch_serial needs a fixed-size kernel") };
+        self.flush()?; // keep stream order: earlier launches go first
         let stride = ops[0].0.len();
         let pbuf = self.gpu.alloc(stride * ops.len())?;
         for (i, (p, _)) in ops.iter().enumerate() {
@@ -275,6 +347,7 @@ impl CudaRuntime {
 
     /// `cudaDeviceSynchronize`: wait for every enqueued launch; surface the first error.
     pub fn synchronize(&self) -> Result<()> {
+        self.flush()?;
         let pending: Vec<InFlight> = std::mem::take(&mut *self.pending.lock().unwrap());
         let mut err = None;
         for f in pending {
@@ -291,14 +364,15 @@ impl CudaRuntime {
 
     // ---- GEMM (cuBLAS backing) -------------------------------------------------------------
 
-    /// Select the GEMM backend. On Linux there is no Accelerate/AMX path, so every choice
-    /// runs on the GPU.
+    /// Select the GEMM backend: `Gpu` (register-blocked Vulkan kernel), `Cpu` (NEON across
+    /// the cores this process may use), or `Auto` (per shape, see [`gemm_on_cpu`]).
     pub fn set_gemm_backend(&self, b: GemmBackend) {
         self.gemm_backend.store(b as u8, Ordering::Relaxed);
     }
 
-    /// `C = alpha * A · B + beta * C`, row-major and packed, on the GPU (tiled shared-
-    /// memory kernel). Enqueued; synchronize before reading `C`.
+    /// `C = alpha * A · B + beta * C`, row-major and packed. GPU launches are recorded on
+    /// the stream (synchronize before reading `C`); the CPU path runs in stream order
+    /// (drains the stream first) and is complete on return.
     #[allow(clippy::too_many_arguments)]
     pub fn sgemm(&self, m: usize, n: usize, k: usize, alpha: f32, a: DevicePtr, b: DevicePtr, beta: f32, c: DevicePtr) -> Result<()> {
         if m == 0 || n == 0 {
@@ -308,12 +382,41 @@ impl CudaRuntime {
         self.check_range(a, m.saturating_mul(k).saturating_mul(f))?;
         self.check_range(b, k.saturating_mul(n).saturating_mul(f))?;
         self.check_range(c, m.saturating_mul(n).saturating_mul(f))?;
+        let backend = match self.gemm_backend.load(Ordering::Relaxed) {
+            1 => GemmBackend::Gpu,
+            2 => GemmBackend::Cpu,
+            _ => GemmBackend::Auto,
+        };
+        let cpu = crate::neon::AVAILABLE
+            && match backend {
+                GemmBackend::Cpu => true,
+                GemmBackend::Gpu => false,
+                GemmBackend::Auto => gemm_on_cpu(m, n, k),
+            };
+        if cpu {
+            self.drain_if_busy()?;
+            // Device pointers are the host mapping of CPU-cached unified memory.
+            unsafe { crate::neon::sgemm(m, n, k, alpha, a as *const f32, b as *const f32, beta, c as *mut f32) };
+            return Ok(());
+        }
+        // 128x128 tiles (TM 8) need enough rows and columns to fill the GPU; skinny or
+        // small products use 64x64 tiles (TM 4). FROST_GEMM_TM forces one.
+        let tm = std::env::var("FROST_GEMM_TM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|t| [4usize, 8].contains(t))
+            .unwrap_or(if m >= 256 && n >= 256 { 8 } else { 4 });
+        let tile = 16 * tm;
         let kern = {
             let mut g = self.gemm.lock().unwrap();
-            if g.is_none() {
-                *g = Some(Arc::new(self.gpu.compile_kernel("sgemm_tiled", GEMM_TILED_GLSL, true)?));
+            match g.get(&tm) {
+                Some(k) => k.clone(),
+                None => {
+                    let k = Arc::new(self.gpu.compile_kernel("sgemm_rb", &gemm_rb_glsl(tm), true)?);
+                    g.insert(tm, k.clone());
+                    k
+                }
             }
-            g.clone().unwrap()
         };
         let (ab, ao, al) = self.resolve(a)?;
         let (bb, bo, bl) = self.resolve(b)?;
@@ -324,10 +427,7 @@ impl CudaRuntime {
         }
         push.extend_from_slice(&alpha.to_le_bytes());
         push.extend_from_slice(&beta.to_le_bytes());
-        let mut batch = self.gpu.batch_on(&self.queue)?;
-        batch.dispatch(&kern, &[(&ab, ao, al), (&bb, bo, bl), (&cb, co, cl)], &push, [n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1])?;
-        self.pending.lock().unwrap().push(batch.commit());
-        Ok(())
+        self.record(Rec { k: kern, binds: vec![(ab, ao, al), (bb, bo, bl), (cb, co, cl)], push, groups: [n.div_ceil(tile) as u32, m.div_ceil(tile) as u32, 1] })
     }
 
     /// [`CudaRuntime::sgemm`] followed by [`CudaRuntime::synchronize`].
@@ -343,6 +443,76 @@ impl CudaRuntime {
     }
 }
 
+/// `Auto` policy, measured on an M4 under Gravity (see ARCHITECTURE.md, "GEMM engines").
+/// Decode-shaped products (M ≤ 8) are bandwidth-bound and avoid the GPU round trip on
+/// the CPU. Up to ~3·10⁸ FLOP (≈512³) NEON on the four P-cores finishes first. Above
+/// that the GPU kernel is faster than the P-cores (270 ms vs 379 ms at 4096³) and leaves
+/// the CPU to the latency-critical threads.
+/// `FROST_GEMM_CPU_MAX_FLOP` moves the crossover.
+pub fn gemm_on_cpu(m: usize, n: usize, k: usize) -> bool {
+    static MAX: OnceLock<f64> = OnceLock::new();
+    let max = *MAX.get_or_init(|| std::env::var("FROST_GEMM_CPU_MAX_FLOP").ok().and_then(|v| v.parse().ok()).unwrap_or(3.0e8));
+    m <= 8 || 2.0 * (m as f64) * (n as f64) * (k as f64) <= max
+}
+
+/// Register-blocked SGEMM, generated for a `TM×TM` per-thread micro-tile: a 256-thread
+/// (16×16) workgroup owns a `16·TM`-square C tile; thread (tx, ty) computes rows
+/// `ty + 16·i` and columns `tx + 16·j` (strided, so shared-memory reads are
+/// conflict-free and global stores coalesce). K steps by `BK` through 1-D shared arrays.
+/// Accumulators are named scalars, never a dynamically indexed local array (that goes
+/// through scratch memory, which read back zeros on Gravity). TM = 8 (128×128 tiles,
+/// 64 accumulators) is the default; TM = 4 suits small or skinny shapes.
+fn gemm_rb_glsl(tm: usize) -> String {
+    let tile = 16 * tm;
+    let bk = if tm >= 8 { 8 } else { 16 };
+    let loads = tile * bk / 256;
+    let mut s = String::new();
+    s += "#version 450\nlayout(local_size_x = 256) in;\n";
+    s += "layout(std430, set = 0, binding = 0) readonly buffer A_ { float A[]; };\n";
+    s += "layout(std430, set = 0, binding = 1) readonly buffer B_ { float B[]; };\n";
+    s += "layout(std430, set = 0, binding = 2) buffer C_ { float C[]; };\n";
+    s += "layout(push_constant) uniform P { uint M; uint N; uint K; float alpha; float beta; } p;\n";
+    // 1-D shared arrays: naga reads `float X[a][b]` with swapped extents (see translate.rs).
+    s += &format!("shared float As[{bk} * {tile}];\nshared float Bs[{bk} * {tile}];\n");
+    s += "void st(uint r, uint c, float v) {\n    if (r < p.M && c < p.N) {\n        uint idx = r * p.N + c;\n        float prev = p.beta == 0.0 ? 0.0 : p.beta * C[idx];\n        C[idx] = p.alpha * v + prev;\n    }\n}\n";
+    s += "void main() {\n    uint tid = gl_LocalInvocationID.x;\n    uint tx = tid & 15u;\n    uint ty = tid >> 4u;\n";
+    s += &format!("    uint row0 = gl_WorkGroupID.y * {tile}u;\n    uint col0 = gl_WorkGroupID.x * {tile}u;\n");
+    for i in 0..tm {
+        let v: Vec<String> = (0..tm).map(|j| format!("c{i}_{j} = 0.0")).collect();
+        s += &format!("    float {};\n", v.join(", "));
+    }
+    s += &format!("    for (uint k0 = 0u; k0 < p.K; k0 += {bk}u) {{\n");
+    s += &format!("        for (uint l = 0u; l < {loads}u; l++) {{\n            uint idx = tid + l * 256u;\n");
+    // A tile: tile rows x bk, stored k-major (As[kk * tile + r]); reads along K are contiguous.
+    s += &format!("            uint ar = idx / {bk}u;\n            uint ak = idx % {bk}u;\n");
+    s += &format!("            As[ak * {tile}u + ar] = (row0 + ar < p.M && k0 + ak < p.K) ? A[(row0 + ar) * p.K + k0 + ak] : 0.0;\n");
+    s += &format!("            uint bkr = idx / {tile}u;\n            uint bc = idx % {tile}u;\n");
+    s += &format!("            Bs[bkr * {tile}u + bc] = (k0 + bkr < p.K && col0 + bc < p.N) ? B[(k0 + bkr) * p.N + col0 + bc] : 0.0;\n");
+    s += "        }\n        barrier();\n";
+    s += &format!("        for (uint kk = 0u; kk < {bk}u; kk++) {{\n");
+    for i in 0..tm {
+        s += &format!("            float a{i} = As[kk * {tile}u + ty + {}u];\n", 16 * i);
+    }
+    for j in 0..tm {
+        s += &format!("            float b{j} = Bs[kk * {tile}u + tx + {}u];\n", 16 * j);
+    }
+    for i in 0..tm {
+        let v: Vec<String> = (0..tm).map(|j| format!("c{i}_{j} += a{i} * b{j};")).collect();
+        s += &format!("            {}\n", v.join(" "));
+    }
+    s += "        }\n        barrier();\n    }\n";
+    for i in 0..tm {
+        for j in 0..tm {
+            s += &format!("    st(row0 + ty + {}u, col0 + tx + {}u, c{i}_{j});\n", 16 * i, 16 * j);
+        }
+    }
+    s += "}\n";
+    s
+}
+
+
+/// The previous 16×16 tiled kernel, kept as a reference for the GEMM tests.
+#[allow(dead_code)]
 const GEMM_TILED_GLSL: &str = r#"
 #version 450
 layout(local_size_x = 16, local_size_y = 16) in;

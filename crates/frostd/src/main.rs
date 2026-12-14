@@ -209,6 +209,13 @@ fn selftest_stage(stage: &str) -> Result<()> {
             let d = g.render(&q, &t, &buf, v_off, 3)?.wait();
             anyhow::ensure!(d.ok, "render error: {:?}", d.error);
             let px = a.typed::<u32>(2 * stride + 2 * 4, 1)[0];
+            if px != 0xff00ff00 {
+                // Coverage map (every 4th pixel) to tell a missing draw from a flipped one.
+                for y in (0..h).step_by(4) {
+                    let row: String = (0..w).step_by(4).map(|x| if a.typed::<u32>(y * stride + x * 4, 1)[0] == 0xff00ff00 { '#' } else { '.' }).collect();
+                    eprintln!("    {row}");
+                }
+            }
             anyhow::ensure!(px == 0xff00ff00, "rasterized pixel wrong: (2,2) = {px:#010x}, want 0xff00ff00 (stride {stride})");
         }
         other => bail!("unknown stage {other}"),
@@ -247,7 +254,10 @@ fn parse_flags(args: &[String]) -> Result<Flags> {
             "--no-watchdog" => cfg.watchdog = false,
             "--slice-us" => cfg.slice_us = it.next().context("--slice-us N")?.parse()?,
             "--no-slicing" => cfg.slice_us = 0,
-            "--keepwarm-us" => cfg.keepwarm_us = it.next().context("--keepwarm-us N")?.parse()?,
+            "--keepwarm-us" => {
+                cfg.keepwarm_us = it.next().context("--keepwarm-us N")?.parse()?;
+                cfg.keepwarm_all = cfg.keepwarm_us > 0;
+            }
             "--idle-spin-us" => cfg.idle_spin_us = it.next().context("--idle-spin-us N")?.parse()?,
             "--run-dir" => cfg.run_dir = it.next().context("--run-dir DIR")?.into(),
             m => manifests.push(m.to_string()),
@@ -274,7 +284,7 @@ fn passthrough_flags(cfg: &Config) -> Vec<String> {
         v.push("--slice-us".into());
         v.push(cfg.slice_us.to_string());
     }
-    if cfg.keepwarm_us > 0 {
+    if cfg.keepwarm_all {
         v.push("--keepwarm-us".into());
         v.push(cfg.keepwarm_us.to_string());
     }
@@ -551,12 +561,21 @@ fn bench_direct(args: &[String]) -> Result<()> {
     let iters: usize = args.iter().position(|a| a == "--iters").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(2000);
     let _ = fb_core::sched::set_thread_qos(fb_core::sched::Qos::UserInteractive);
     let g = fb_gpu::Gpu::new()?;
-    let buf = g.alloc(1 << 16)?;
+    // `--sha256 N`: time a batch of N 64-byte SHA-256 messages instead of a noop.
+    let sha: Option<u32> = args.iter().position(|a| a == "--sha256").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?;
+    let buf = g.alloc((1 << 16).max(sha.unwrap_or(0) as usize * 96 + 4096))?;
     let q = g.new_queue()?;
     let mut job = fb_core::abi::Job { kernel: fb_core::abi::kernel::NOOP, n_args: 1, grid: [1, 1, 1], ..Default::default() };
     job.args[0] = fb_core::abi::BufRef { off: 0, len: 16 };
+    if let Some(n) = sha {
+        let n = n.max(1);
+        job = fb_core::abi::Job { kernel: fb_core::abi::kernel::SHA256_BATCH, n_args: 2, grid: [n, 1, 1], ..Default::default() };
+        job.args[0] = fb_core::abi::BufRef { off: 0, len: n as u64 * 64 };
+        job.args[1] = fb_core::abi::BufRef { off: fb_core::round_up(n as usize * 64, 256) as u64, len: n as u64 * 32 };
+        job.params[..3].copy_from_slice(&[n, 64, 64]);
+    }
     let win = fb_gpu::Window { off: 0, len: buf.len as u64 };
-    for mode in ["spin", "wait"] {
+    for mode in ["wait", "spin", "wait"] {
         let mut samples = Vec::with_capacity(iters);
         for i in 0..iters + 100 {
             let t0 = fb_core::time::now_ns();
@@ -569,7 +588,8 @@ fn bench_direct(args: &[String]) -> Result<()> {
                 samples.push(fb_core::time::now_ns() - t0);
             }
         }
-        println!("direct-metal noop round trip ({mode:>4}): {}", fb_core::time::Summary::of(&mut samples));
+        let what = if sha.is_some() { "sha256 batch" } else { "noop" };
+        println!("direct-gpu {what} round trip ({mode:>4}): {}", fb_core::time::Summary::of(&mut samples));
     }
     Ok(())
 }

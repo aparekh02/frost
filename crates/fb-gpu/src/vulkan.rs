@@ -68,6 +68,8 @@ pub fn compile_glsl(src: &str, stage: naga::ShaderStage) -> Result<(naga::Module
     let module = fe
         .parse(&naga::front::glsl::Options::from(stage), src)
         .map_err(|e| anyhow!("GLSL compile failed:\n{}", e.emit_to_string(src)))?;
+    let mut module = module;
+    fix_workgroup_barriers(&mut module);
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| anyhow!("shader validation failed:\n{}", e.emit_to_string(src)))?;
@@ -85,6 +87,45 @@ pub fn compile_glsl(src: &str, stage: naga::ShaderStage) -> Result<(naga::Module
     let pipe = naga::back::spv::PipelineOptions { shader_stage: stage, entry_point: "main".into() };
     let spv = naga::back::spv::write_vec(&module, &info, &opts, Some(&pipe)).map_err(|e| anyhow!("SPIR-V emit failed: {e}"))?;
     Ok((module, spv))
+}
+
+/// naga's GLSL frontend lowers `barrier()` to `ControlBarrier(Barrier::all())`. `all()`
+/// includes `SUB_GROUP`, and the SPIR-V backend then picks **Subgroup** as the barrier's
+/// execution scope. The result synchronizes only one 32-wide SIMD group, so any workgroup
+/// larger than a subgroup races on shared memory. (That looked like a Gravity driver bug:
+/// block 32 always passed and every block ≥64 failed.) GLSL's `barrier()` is a
+/// workgroup execution barrier, so drop `SUB_GROUP` from every barrier before emitting
+/// SPIR-V. With it gone the writer emits
+/// `OpControlBarrier(Workgroup, Device|Workgroup, AcquireRelease|WorkgroupMemory|UniformMemory)`.
+pub fn fix_workgroup_barriers(m: &mut naga::Module) {
+    fn walk(b: &mut naga::Block) {
+        for s in b.iter_mut() {
+            match s {
+                naga::Statement::ControlBarrier(f) | naga::Statement::MemoryBarrier(f) => {
+                    if f.contains(naga::Barrier::WORK_GROUP) {
+                        f.remove(naga::Barrier::SUB_GROUP);
+                    }
+                }
+                naga::Statement::Block(inner) => walk(inner),
+                naga::Statement::If { accept, reject, .. } => {
+                    walk(accept);
+                    walk(reject);
+                }
+                naga::Statement::Switch { cases, .. } => cases.iter_mut().for_each(|c| walk(&mut c.body)),
+                naga::Statement::Loop { body, continuing, .. } => {
+                    walk(body);
+                    walk(continuing);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (_, f) in m.functions.iter_mut() {
+        walk(&mut f.body);
+    }
+    for ep in m.entry_points.iter_mut() {
+        walk(&mut ep.function.body);
+    }
 }
 
 /// Resource checks for a custom (capsule-supplied) compute kernel: only storage buffers in
@@ -203,6 +244,9 @@ impl Drop for Kernel {
 struct RenderPipe {
     ctx: Arc<Ctx>,
     pipe: vk::Pipeline,
+    /// +1, or -1 when this driver rasterizes Vulkan clip space upside down (measured once
+    /// at device creation by [`Gpu::calibrate_render`]).
+    ysign: f32,
 }
 impl Drop for RenderPipe {
     fn drop(&mut self) {
@@ -345,7 +389,7 @@ unsafe fn make_ctx(entry: ash::Entry, inst: ash::Instance, pd: vk::PhysicalDevic
         &vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&rb),
         None,
     )?;
-    let rpcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(8)];
+    let rpcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(16)];
     let rpl = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[rdsl]).push_constant_ranges(&rpcr), None)?;
     let ts_bits = fams[qfam as usize].timestamp_valid_bits;
     let cpu = dev_type == vk::PhysicalDeviceType::CPU;
@@ -451,7 +495,7 @@ impl Gpu {
             names: RwLock::new(BTreeMap::new()),
             next_id: AtomicU32::new(kernel::FIRST_CUSTOM),
             render: None,
-            default_q: GpuQueue { ctx: ctx.clone(), free: Arc::new(Mutex::new(Vec::new())) },
+            default_q: GpuQueue { ctx: ctx.clone(), free: Arc::new(Mutex::new(Vec::new())), retiring: Arc::new(Mutex::new(Vec::new())) },
             name,
             driver,
             dev_type,
@@ -473,9 +517,67 @@ impl Gpu {
         }
         if bits & 4 != 0 {
             g.render = Some(g.build_render_pipeline().context("render pipeline")?);
+            match g.calibrate_render() {
+                Ok(ysign) => g.render.as_mut().unwrap().ysign = ysign,
+                Err(e) => eprintln!("fb-gpu: render orientation probe failed ({e:#}); assuming Vulkan convention"),
+            }
             g.names.write().unwrap().insert("draw_triangles".to_string(), kernel::DRAW_TRIANGLES);
         }
         Ok(g)
+    }
+
+    /// Draw a triangle in the top rows of a 16x16 target and read it back. Vulkan puts
+    /// clip-space y = -1 at the top row; Gravity (Mesa 26.3, M4) rasterizes it at the
+    /// bottom, which drew every frame upside down and failed the render self-test. Returns
+    /// the y sign the vertex stage must apply. It is measured rather than hard-coded, so a
+    /// fixed driver needs no change here.
+    fn calibrate_render(&self) -> Result<f32> {
+        let (w, h) = (16usize, 16usize);
+        let stride = self.fb_stride_bytes(w);
+        let v_off = fb_core::round_up(h * stride, 256);
+        let buf = self.alloc(v_off + 3 * crate::VERTEX_BYTES)?;
+        unsafe { std::ptr::write_bytes(buf.as_ptr(), 0, v_off) };
+        let tri = [(0.0f32, 0.0f32), (32.0, 0.0), (0.0, 8.0)];
+        for (i, (x, y)) in tri.iter().enumerate() {
+            let v: [f32; 12] = [0.0, 1.0, 0.0, 1.0, *x, *y, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0];
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, buf.as_ptr().add(v_off + i * crate::VERTEX_BYTES), crate::VERTEX_BYTES) };
+        }
+        let q = self.new_queue()?;
+        let t = self.make_target(&buf, 0, w, h)?;
+        let d = self.render(&q, &t, &buf, v_off, 3)?.wait();
+        if !d.ok {
+            bail!("probe render failed: {:?}", d.error);
+        }
+        let px = |x: usize, y: usize| unsafe { std::ptr::read_volatile(buf.as_ptr().add(y * stride + x * 4) as *const u32) };
+        let green = 0xff00ff00u32;
+        match (px(1, 1) == green, px(1, h - 2) == green) {
+            (true, false) => Ok(1.0),
+            (false, true) => Ok(-1.0),
+            (top, bottom) => bail!("ambiguous coverage (top {top}, bottom {bottom})"),
+        }
+    }
+
+    /// Whether a hardware-rasterized frame should be submitted only once the GPU has
+    /// finished everything earlier on the queue. On Apple/Asahi-derived drivers (Gravity,
+    /// Honeykrisp) a frame queued behind another starts only when the kernel retires the
+    /// previous job, which happens ~150-300 µs after the GPU finishes (the same latency that
+    /// makes fences late). Measured on the M4: 4 frames in flight ran at 2000 fps, one at a
+    /// time (submitted the moment the completion word lands) at 4600 fps. Compute batches
+    /// don't pay this, so they stay pipelined. `FROST_VK_RENDER_SERIAL=0|1` overrides.
+    pub fn serialize_render(&self) -> bool {
+        match std::env::var("FROST_VK_RENDER_SERIAL").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => {
+                let d = self.driver.to_ascii_lowercase();
+                ["gravity", "honeykrisp", "asahi"].iter().any(|k| d.contains(k))
+            }
+        }
+    }
+
+    /// Whether the render plane corrects a driver that rasterizes y upside down.
+    pub fn render_y_flipped(&self) -> bool {
+        self.render.as_ref().is_some_and(|r| r.ysign < 0.0)
     }
 
     fn shader_module(&self, spv: &[u32]) -> Result<vk::ShaderModule> {
@@ -524,7 +626,17 @@ impl Gpu {
         ];
         let fmts = [vk::Format::R8G8B8A8_UNORM];
         let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&fmts);
-        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        // Vertices come from the arena through the fixed-function vertex-input path (one
+        // binding, 48-byte GVertex) at the arena offset the capsule named; the offset is
+        // bounds-checked by the daemon before the GPU sees it.
+        let vb = [vk::VertexInputBindingDescription::default().binding(0).stride(crate::VERTEX_BYTES as u32).input_rate(vk::VertexInputRate::VERTEX)];
+        let va = [
+            vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(0),
+            vk::VertexInputAttributeDescription::default().location(1).binding(0).format(vk::Format::R32G32_SFLOAT).offset(16),
+            vk::VertexInputAttributeDescription::default().location(2).binding(0).format(vk::Format::R32G32_SFLOAT).offset(24),
+            vk::VertexInputAttributeDescription::default().location(3).binding(0).format(vk::Format::R32_SFLOAT).offset(32),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
@@ -563,7 +675,7 @@ impl Gpu {
             self.ctx.dev.destroy_shader_module(fm, None);
         }
         let pipe = r.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines: {e}"))?[0];
-        Ok(RenderPipe { ctx: self.ctx.clone(), pipe })
+        Ok(RenderPipe { ctx: self.ctx.clone(), pipe, ysign: 1.0 })
     }
 
     /// Row stride (bytes) of an RGBA8 framebuffer of `width` texels. Both the daemon and
@@ -645,26 +757,42 @@ impl Gpu {
     }
 
     fn new_vk_buffer(&self, size: u64, ext: Option<vk::ExternalMemoryHandleTypeFlags>) -> Result<vk::Buffer> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        new_vk_buffer(&self.ctx, size, ext)
+    }
+
+    /// Daemon-owned, host-visible GPU buffer (benchmarks, keep-warm, fb-cuda allocations).
+    pub fn alloc(&self, len: usize) -> Result<GpuBuffer> {
+        alloc_host(&self.ctx, len)
+    }
+}
+
+fn new_vk_buffer(ctx: &Ctx, size: u64, ext: Option<vk::ExternalMemoryHandleTypeFlags>) -> Result<vk::Buffer> {
+    {
+        // VERTEX_BUFFER: the render plane binds the arena's vertex range as a vertex buffer.
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::VERTEX_BUFFER;
         let mut ei = vk::ExternalMemoryBufferCreateInfo::default();
         let mut bci = vk::BufferCreateInfo::default().size(size).usage(usage);
         if let Some(h) = ext {
             ei = ei.handle_types(h);
             bci = bci.push_next(&mut ei);
         }
-        Ok(unsafe { self.ctx.dev.create_buffer(&bci, None)? })
+        Ok(unsafe { ctx.dev.create_buffer(&bci, None)? })
     }
+}
 
-    /// Daemon-owned, host-visible GPU buffer (benchmarks, keep-warm, fb-cuda allocations).
-    pub fn alloc(&self, len: usize) -> Result<GpuBuffer> {
+fn alloc_host(ctx: &Arc<Ctx>, len: usize) -> Result<GpuBuffer> {
+    {
         let size = fb_core::round_up(len.max(16), 256) as u64;
-        let d = &self.ctx.dev;
+        let d = &ctx.dev;
         unsafe {
-            let buf = self.new_vk_buffer(size, None)?;
+            let buf = new_vk_buffer(ctx, size, None)?;
             let req = d.get_buffer_memory_requirements(buf);
             let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let prefer = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_CACHED;
-            let Some(mt) = self.ctx.find_mem(req.memory_type_bits, want, prefer) else {
+            let Some(mt) = ctx.find_mem(req.memory_type_bits, want, prefer) else {
                 d.destroy_buffer(buf, None);
                 bail!("no host-visible memory type");
             };
@@ -675,13 +803,16 @@ impl Gpu {
                     bail!("vkAllocateMemory({}): {e}", req.size);
                 }
             };
-            let inner = BufInner { ctx: self.ctx.clone(), buf, mem, size: req.size };
+            let inner = BufInner { ctx: ctx.clone(), buf, mem, size: req.size };
             d.bind_buffer_memory(buf, mem, 0)?;
             let ptr = d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
-            self.ctx.allocated.fetch_add(req.size as usize, Ordering::Relaxed);
+            ctx.allocated.fetch_add(req.size as usize, Ordering::Relaxed);
             Ok(GpuBuffer { inner: Arc::new(inner), len, base: ptr as usize, base_off: 0, vk_len: size })
         }
     }
+}
+
+impl Gpu {
 
     /// Import page-aligned host memory as a zero-copy GPU buffer. Needs
     /// `VK_EXT_external_memory_host` (Mesa's llvmpipe, AMD/Intel; not Asahi). Prefer
@@ -805,7 +936,7 @@ impl Gpu {
     /// A dedicated submission context. Each capsule gets its own so its command-buffer
     /// slots and in-flight accounting are independent of other capsules.
     pub fn new_queue(&self) -> Result<GpuQueue> {
-        Ok(GpuQueue { ctx: self.ctx.clone(), free: Arc::new(Mutex::new(Vec::new())) })
+        Ok(GpuQueue { ctx: self.ctx.clone(), free: Arc::new(Mutex::new(Vec::new())), retiring: Arc::new(Mutex::new(Vec::new())) })
     }
 
     /// An optimal-tiling RGBA8 render target for the framebuffer at `buf[off..]` of a
@@ -888,11 +1019,8 @@ impl Gpu {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, rp.pipe);
                 d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
                 d.cmd_set_scissor(cb, 0, &[area]);
-                let range = (vcount * crate::VERTEX_BYTES) as u64;
-                let info = [vk::DescriptorBufferInfo::default().buffer(buf.inner.buf).offset(vbuf_off as u64 - buf.base_off).range(range)];
-                let wr = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
-                self.ctx.pushd.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::GRAPHICS, self.ctx.rpl, 0, &wr);
-                let vp = [w as f32, h as f32];
+                d.cmd_bind_vertex_buffers(cb, 0, &[buf.inner.buf], &[vbuf_off as u64 - buf.base_off]);
+                let vp = [w as f32, h as f32, rp.ysign, 0.0];
                 d.cmd_push_constants(cb, self.ctx.rpl, vk::ShaderStageFlags::VERTEX, 0, bytes_of(&vp));
                 d.cmd_draw(cb, vcount as u32, 1, 0, 0);
             }
@@ -1032,12 +1160,34 @@ struct Slot {
     cb: vk::CommandBuffer,
     fence: vk::Fence,
     qp: vk::QueryPool,
+    /// Host-visible completion word. Every submission ends with a `vkCmdFillBuffer` of
+    /// `epoch` into it, ordered after all of the submission's work. On Apple/Gravity the
+    /// kernel signals the fence ~150-250 us after the GPU actually finishes; the word is
+    /// visible as soon as the last dispatch retires.
+    sig: GpuBuffer,
+    epoch: u32,
+}
+
+impl Slot {
+    fn sig_word(&self) -> u32 {
+        unsafe { std::ptr::read_volatile(self.sig.as_ptr() as *const u32) }
+    }
+}
+
+/// A slot whose work is complete (completion word seen) but whose fence the kernel has not
+/// signalled yet. The command buffer and the buffers it referenced stay owned here until
+/// the fence signals, which is when Vulkan allows reuse.
+struct Retiring {
+    slot: Slot,
+    _keep: Vec<Arc<BufInner>>,
+    _target: Option<Arc<TargetInner>>,
 }
 
 #[derive(Clone)]
 pub struct GpuQueue {
     ctx: Arc<Ctx>,
     free: Arc<Mutex<Vec<Slot>>>,
+    retiring: Arc<Mutex<Vec<Retiring>>>,
 }
 
 impl Drop for GpuQueue {
@@ -1045,7 +1195,17 @@ impl Drop for GpuQueue {
         // Last handle: in-flight work holds its own clone, so every slot here is idle.
         if Arc::strong_count(&self.free) == 1 {
             let d = &self.ctx.dev;
-            for s in self.free.lock().unwrap().drain(..) {
+            let retiring: Vec<Retiring> = self.retiring.lock().unwrap().drain(..).collect();
+            let mut slots: Vec<Slot> = Vec::new();
+            for r in retiring {
+                if unsafe { d.wait_for_fences(&[r.slot.fence], true, timeout().as_nanos() as u64) }.is_ok() {
+                    slots.push(r.slot);
+                } else {
+                    std::mem::forget(r); // still owned by the GPU: never destroy
+                }
+            }
+            slots.extend(self.free.lock().unwrap().drain(..));
+            for s in slots {
                 unsafe {
                     d.destroy_fence(s.fence, None);
                     if s.qp != vk::QueryPool::null() {
@@ -1059,7 +1219,26 @@ impl Drop for GpuQueue {
 }
 
 impl GpuQueue {
+    /// Move retiring slots whose fence has signalled back to the free list.
+    fn reap(&self) {
+        let mut r = self.retiring.lock().unwrap();
+        if r.is_empty() {
+            return;
+        }
+        let d = &self.ctx.dev;
+        let mut i = 0;
+        while i < r.len() {
+            if matches!(unsafe { d.get_fence_status(r[i].slot.fence) }, Ok(true)) {
+                let done = r.swap_remove(i);
+                self.recycle(done.slot);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn take_slot(&self) -> Result<Slot> {
+        self.reap();
         if let Some(s) = self.free.lock().unwrap().pop() {
             return Ok(s);
         }
@@ -1078,7 +1257,9 @@ impl GpuQueue {
             } else {
                 vk::QueryPool::null()
             };
-            Ok(Slot { pool, cb, fence, qp })
+            let sig = alloc_host(&self.ctx, 16)?;
+            std::ptr::write_volatile(sig.as_ptr() as *mut u32, 0);
+            Ok(Slot { pool, cb, fence, qp, sig, epoch: 0 })
         }
     }
 
@@ -1109,10 +1290,21 @@ impl GpuQueue {
     }
 
     /// Finish recording (make all writes visible to the host) and submit.
-    fn submit(&self, slot: Slot, keep: Vec<Arc<BufInner>>) -> InFlight {
+    fn submit(&self, mut slot: Slot, keep: Vec<Arc<BufInner>>) -> InFlight {
         let d = &self.ctx.dev;
         let t0 = Instant::now();
+        slot.epoch = slot.epoch.wrapping_add(1).max(1);
         let r = unsafe {
+            // Completion word: after every prior command of this submission (execution
+            // dependency on all compute/transfer/graphics work), write `epoch`.
+            let all = vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER
+                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            let mb = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(slot.cb, all, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            d.cmd_fill_buffer(slot.cb, slot.sig.inner.buf, 0, 4, slot.epoch);
             let mb = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE);
@@ -1135,7 +1327,7 @@ impl GpuQueue {
             })
         };
         let err = r.err().map(|e| format!("vkQueueSubmit: {e}"));
-        InFlight { q: self.clone(), slot: Some(slot), t0, keep, target: None, err }
+        InFlight { q: self.clone(), slot: Some(slot), t0, keep, target: None, err, polls: std::cell::Cell::new(0) }
     }
 }
 
@@ -1375,9 +1567,37 @@ pub struct InFlight {
     keep: Vec<Arc<BufInner>>,
     target: Option<Arc<TargetInner>>,
     err: Option<String>,
+    /// `is_done` calls since the last fence check (the fence is an ioctl; see `is_done`).
+    polls: std::cell::Cell<u32>,
+}
+
+/// How long [`InFlight::wait`] busy-polls the completion word before blocking on the fence
+/// (`FROST_VK_SPIN_US`, default 2000 µs). Short GPU jobs (inference steps, crypto
+/// batches) complete inside the spin window and skip the kernel's slow fence signal; long
+/// ones stop burning a core and sleep in the driver after the window.
+fn spin_budget() -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_micros(*US.get_or_init(|| std::env::var("FROST_VK_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)))
+}
+
+/// Back-off between polls of the completion word (~100-200 ns). Hammering the cache
+/// line that the GPU is about to write costs the GPU time on unified memory: a tight
+/// `spin_loop` poll measured a p90 of 584 µs for a job that completes in ~200 µs when
+/// polled more gently.
+#[inline(always)]
+fn pause() {
+    for _ in 0..32 {
+        std::hint::spin_loop();
+    }
 }
 
 impl InFlight {
+    fn word_done(&self) -> bool {
+        match &self.slot {
+            Some(s) if self.err.is_none() => s.sig_word() == s.epoch,
+            _ => false,
+        }
+    }
     fn fence_done(&self) -> bool {
         match &self.slot {
             Some(s) if self.err.is_none() => !matches!(unsafe { self.q.ctx.dev.get_fence_status(s.fence) }, Ok(false)),
@@ -1387,16 +1607,37 @@ impl InFlight {
     /// Busy-poll for completion (lowest latency; burns a core). Bounded by the timeout.
     pub fn spin(self) -> Done {
         let deadline = Instant::now() + timeout();
-        while !self.fence_done() {
-            if Instant::now() > deadline {
-                return self.timed_out();
+        let mut n = 0u32;
+        while !self.word_done() {
+            // The fence is a syscall: check it only every 64 polls of the word.
+            n = n.wrapping_add(1);
+            if n % 64 == 0 {
+                if self.fence_done() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return self.timed_out();
+                }
             }
-            std::hint::spin_loop();
+            pause();
         }
         self.done()
     }
-    /// Block in the driver until completion (bounded by the timeout).
+    /// Spin on the completion word for up to [`spin_budget`], then block in the driver
+    /// until the fence signals (bounded by the timeout).
     pub fn wait(self) -> Done {
+        let spin_until = Instant::now() + spin_budget();
+        let mut n = 0u32;
+        while Instant::now() < spin_until {
+            if self.word_done() {
+                return self.done();
+            }
+            n = n.wrapping_add(1);
+            if n % 64 == 0 && self.fence_done() {
+                return self.done();
+            }
+            pause();
+        }
         if let (Some(s), None) = (&self.slot, &self.err) {
             let r = unsafe { self.q.ctx.dev.wait_for_fences(&[s.fence], true, timeout().as_nanos() as u64) };
             if r == Err(vk::Result::TIMEOUT) {
@@ -1405,8 +1646,18 @@ impl InFlight {
         }
         self.done()
     }
+    /// Non-blocking completion check, cheap enough for a dispatcher's poll loop: it reads
+    /// the completion word every call but asks the kernel for the fence (an ioctl) only
+    /// every 64th call. The fence is needed only for errors / device loss, which never
+    /// write the word; polling it continuously slowed back-to-back GPU work on Gravity
+    /// (pipelined frames ran 2.5x slower than one-at-a-time).
     pub fn is_done(&self) -> bool {
-        self.fence_done()
+        if self.word_done() {
+            return true;
+        }
+        let n = self.polls.get().wrapping_add(1);
+        self.polls.set(n);
+        n % 64 == 0 && self.fence_done()
     }
     fn timed_out(mut self) -> Done {
         // The GPU still owns the slot: leak it rather than recycle a busy command buffer.
@@ -1417,20 +1668,32 @@ impl InFlight {
         let host_ns = self.t0.elapsed().as_nanos() as u64;
         let slot = self.slot.take().unwrap();
         let d = &self.q.ctx.dev;
-        let (ok, error) = match (&self.err, unsafe { d.get_fence_status(slot.fence) }) {
+        let fence = unsafe { d.get_fence_status(slot.fence) };
+        let word = self.err.is_none() && slot.sig_word() == slot.epoch;
+        let (ok, error) = match (&self.err, fence) {
             (Some(e), _) => (false, Some(e.clone())),
             (None, Ok(true)) => (true, None),
+            (None, Ok(false)) if word => (true, None),
             (None, Ok(false)) => (false, Some("not complete".into())),
             (None, Err(e)) => (false, Some(format!("device error: {e}"))),
         };
+        let signalled = matches!(fence, Ok(true));
         let mut gpu_ns = host_ns;
-        if ok && slot.qp != vk::QueryPool::null() {
+        if ok && signalled && slot.qp != vk::QueryPool::null() {
             let mut ts = [0u64; 2];
             if unsafe { d.get_query_pool_results(slot.qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok() {
                 let m = self.q.ctx.ts_mask;
                 let dt = (ts[1] & m).wrapping_sub(ts[0] & m) & m;
                 gpu_ns = (dt as f64 * self.q.ctx.limits.timestamp_period as f64) as u64;
             }
+        }
+        if ok && !signalled {
+            // Work is done but the kernel has not signalled the fence yet: park the slot
+            // (with what it references) until it does; `take_slot` reaps it.
+            let keep = std::mem::take(&mut self.keep);
+            let target = self.target.take();
+            self.q.retiring.lock().unwrap().push(Retiring { slot, _keep: keep, _target: target });
+            return Done { ok, gpu_ns, error };
         }
         if ok || self.err.is_some() {
             self.q.recycle(slot);

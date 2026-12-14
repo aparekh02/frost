@@ -23,7 +23,9 @@
 //!   (RLIMIT_RTPRIO) or `SCHED_RR` granted by **rtkit** (`org.freedesktop.RealtimeKit1`) — the desktop
 //!   service PipeWire/PulseAudio use. A sandboxed capsule can't reach D-Bus, so it asks its
 //!   broker over the inherited `FROST_SCHED_FD` channel and the broker asks rtkit for it.
-//!   `RLIMIT_RTTIME` bounds a runaway RT thread (the kernel-enforced "be honest" rule).
+//!   `RLIMIT_RTTIME` bounds a runaway RT thread (the kernel-enforced "be honest" rule): at
+//!   the soft limit a SIGXCPU watchdog demotes it to SCHED_OTHER instead of letting the
+//!   kernel kill the process at the hard limit.
 //! * **Footprint** – private resident memory from `/proc/<pid>/statm` (resident − shared):
 //!   the shared GPU arena is excluded exactly as it is from phys_footprint.
 
@@ -89,6 +91,12 @@ mod macos {
     /// * `constraint_ns`  – max wall time from start to finish of the computation
     ///
     /// The kernel demotes threads that overrun `computation` persistently, so be honest.
+    /// Mach time-constraint threads are not killed for overrunning (the kernel demotes
+    /// them itself), so there is nothing to count on macOS.
+    pub fn rt_demotions() -> u64 {
+        0
+    }
+
     pub fn set_realtime(period_ns: u64, computation_ns: u64, constraint_ns: u64) -> Result<()> {
         use crate::time::ns_to_ticks;
         let pol = ThreadTimeConstraintPolicy {

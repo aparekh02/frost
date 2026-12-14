@@ -46,7 +46,25 @@ pub fn profile(m: &Manifest, exec: &Path, root: &Path) -> String {
         s.push_str(&format!("(allow file-read* file-write* (subpath {}))\n", sbpl_str(&real(Path::new(w)))));
     }
     if m.sandbox.network {
-        s.push_str("(allow network* system-socket)\n(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
+        if m.sandbox.tcp_connect.is_none() && m.sandbox.tcp_bind.is_none() {
+            s.push_str("(allow network* system-socket)\n");
+        } else {
+            // Port allowlist: UDP (DNS etc.) unrestricted as on Linux; TCP only to/at
+            // the listed ports. An unset list leaves that direction unrestricted.
+            s.push_str("(allow system-socket)\n(allow network-outbound (remote udp))\n(allow network-inbound (local udp))\n(allow network-bind (local udp))\n");
+            s.push_str("(allow network-outbound (remote unix-socket))\n");
+            match &m.sandbox.tcp_connect {
+                None => s.push_str("(allow network-outbound (remote tcp))\n"),
+                Some(ports) => ports.iter().for_each(|p| s.push_str(&format!("(allow network-outbound (remote tcp \"*:{p}\"))\n"))),
+            }
+            match &m.sandbox.tcp_bind {
+                None => s.push_str("(allow network-bind (local tcp))\n(allow network-inbound (local tcp))\n"),
+                Some(ports) => ports.iter().for_each(|p| {
+                    s.push_str(&format!("(allow network-bind (local tcp \"*:{p}\"))\n(allow network-inbound (local tcp \"*:{p}\"))\n"))
+                }),
+            }
+        }
+        s.push_str("(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
     }
     if m.sandbox.gpu_direct {
         // Direct Metal/GPU compute from inside the sandbox (fb-cuda's own MTLDevice).

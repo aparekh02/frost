@@ -224,3 +224,44 @@ fn block_sum_shared_memory() {
     let total: f32 = partial.iter().sum();
     assert_eq!(total, n as f32, "block reduction sum mismatch");
 }
+
+/// A non-square `__shared__` tile (transpose through a padded 32x33 tile): catches both the
+/// naga dimension-order bug and workgroup-barrier scope bugs.
+#[test]
+fn shared_2d_tile_transpose() {
+    let rt = CudaRuntime::new().unwrap();
+    let m = rt
+        .load_cuda_source(
+            r#"
+extern "C" __global__ void transpose(const float* in, float* out, int n) {
+    __shared__ float tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    for (int j = 0; j < 32; j += 8) {
+        if (x < n && y + j < n) tile[threadIdx.y + j][threadIdx.x] = in[(y + j) * n + x];
+    }
+    __syncthreads();
+    x = blockIdx.y * 32 + threadIdx.x;
+    y = blockIdx.x * 32 + threadIdx.y;
+    for (int j = 0; j < 32; j += 8) {
+        if (x < n && y + j < n) out[(y + j) * n + x] = tile[threadIdx.x][threadIdx.y + j];
+    }
+}
+"#,
+        )
+        .unwrap();
+    let f = m.function("transpose").unwrap();
+    let n = 200usize;
+    let x: Vec<f32> = (0..n * n).map(|i| i as f32).collect();
+    let (dx, dy) = (rt.malloc(n * n * 4).unwrap(), rt.malloc(n * n * 4).unwrap());
+    rt.copy_to_device(dx, &x).unwrap();
+    let g = (n as u32).div_ceil(32);
+    f.launch_sync([g, g, 1], [32, 8, 1], &[Arg::Ptr(dx), Arg::Ptr(dy), Arg::scalar(n as i32)]).unwrap();
+    let mut y = vec![0f32; n * n];
+    rt.copy_from_device(&mut y, dy).unwrap();
+    for r in 0..n {
+        for c in 0..n {
+            assert_eq!(y[r * n + c], x[c * n + r], "transpose mismatch at ({r},{c})");
+        }
+    }
+}

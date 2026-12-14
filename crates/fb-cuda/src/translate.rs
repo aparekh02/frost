@@ -656,7 +656,7 @@ pub fn cuda_to_glsl(src: &str) -> Result<Vec<GlslKernel>> {
             if decl.starts_with("extern") {
                 bail!("dynamic `extern __shared__` memory is not supported");
             }
-            shared.push_str(&format!("shared {decl}\n"));
+            shared.push_str(&format!("shared {}\n", naga_array_dims(&decl)));
             b.replace_range(i..end, "");
         }
         let pc = if push_fields.is_empty() {
@@ -683,9 +683,32 @@ pub fn cuda_to_glsl(src: &str) -> Result<Vec<GlslKernel>> {
     Ok(out)
 }
 
+/// naga's GLSL frontend builds `T x[A][B]` as an array of A-element arrays with B
+/// outer elements (it wraps the type once per `[]` in source order), the reverse of C
+/// and GLSL. Indexing `x[i][j]` then bounds-checks `i < B` and `j < A`, so any
+/// non-square shared tile silently reads zeros and drops writes. Reverse the
+/// dimensions in the declaration so the C meaning survives (a no-op for 1-D arrays).
+fn naga_array_dims(decl: &str) -> String {
+    let Some(open) = decl.find('[') else { return decl.to_string() };
+    let Some(close) = decl.rfind(']') else { return decl.to_string() };
+    let dims: Vec<&str> = decl[open..=close].split('[').filter(|d| !d.is_empty()).map(|d| d.trim_end_matches(']')).collect();
+    if dims.len() < 2 {
+        return decl.to_string();
+    }
+    let rev: String = dims.iter().rev().map(|d| format!("[{d}]")).collect();
+    format!("{}{}{}", &decl[..open], rev, &decl[close + 1..])
+}
+
 #[cfg(test)]
 mod glsl_tests {
     use super::*;
+
+    #[test]
+    fn multi_dim_shared_is_reversed_for_naga() {
+        assert_eq!(naga_array_dims("float t[16][17];"), "float t[17][16];");
+        assert_eq!(naga_array_dims("float t[64];"), "float t[64];");
+        assert_eq!(naga_array_dims("int x[2][3][4];"), "int x[4][3][2];");
+    }
 
     #[test]
     fn casts_and_types() {

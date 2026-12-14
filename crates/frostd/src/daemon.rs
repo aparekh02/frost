@@ -43,9 +43,12 @@ pub struct Config {
     pub quiet: bool,
     /// Poll phys_footprint and SIGKILL capsules over their limit (backs up jetsam).
     pub watchdog: bool,
-    /// While capsules are attached, submit a tiny GPU pulse this often (0 = off) so the
-    /// GPU doesn't drop into a low power state between sparse latency-critical jobs.
+    /// Keep-warm pulse interval. Pulses run while a capsule with `gpu.keep_warm` is
+    /// attached (every capsule, if `--keepwarm-us` was given explicitly), so the GPU
+    /// doesn't drop into a low power state between sparse latency-critical jobs.
     pub keepwarm_us: u64,
+    /// `--keepwarm-us` given: pulse for every attached capsule, not only `keep_warm` ones.
+    pub keepwarm_all: bool,
     /// Preemption by slicing: while a higher-priority capsule is active, splittable jobs
     /// from lower-priority capsules are cut into chunks of about this much GPU time.
     pub slice_us: u64,
@@ -80,7 +83,8 @@ impl Default for Config {
             working_set_fraction: 0.6,
             quiet: false,
             watchdog: true,
-            keepwarm_us: 0,
+            keepwarm_us: 1000,
+            keepwarm_all: false,
             slice_us: 100,
             active_window_us: 20_000,
         }
@@ -198,6 +202,8 @@ struct Lane {
     priority: i32,
     /// Max command buffers this capsule may have on the GPU at once (occupancy cap).
     max_inflight: usize,
+    /// Manifest `gpu.keep_warm`.
+    keep_warm: bool,
     /// Rolling GPU-utilization window: busy ns accumulated since `util_win_start`.
     util_win_start: u64,
     util_busy_ns: u64,
@@ -367,6 +373,42 @@ impl Daemon {
         // never sees D-Bus); real-time requests go over this channel to frostd, which
         // checks them and grants via SCHED_DEADLINE / SCHED_FIFO / rtkit. (On macOS any
         // thread may request the Mach real-time band itself.)
+        // Raw sockets (scanners, packet capture): opened here with the broker's
+        // CAP_NET_RAW and inherited; the sandboxed capsule could never open them itself.
+        #[cfg(target_os = "linux")]
+        let _raw: Vec<std::os::fd::OwnedFd> = {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let mut fds = Vec::new();
+            let mut spec = Vec::new();
+            if !m.sandbox.raw_sockets.is_empty() && !m.sandbox.network {
+                anyhow::bail!("capsule {}: sandbox.raw_sockets needs sandbox.network = true", m.name);
+            }
+            for name in &m.sandbox.raw_sockets {
+                let Some(&(_, dom, ty, proto)) = proto::RAW_SOCKET_KINDS.iter().find(|k| k.0 == name) else {
+                    anyhow::bail!("capsule {}: unknown raw socket kind {name:?} (one of: {})", m.name,
+                        proto::RAW_SOCKET_KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(" "));
+                };
+                let fd = unsafe { libc::socket(dom, ty | libc::SOCK_CLOEXEC, proto) };
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    anyhow::bail!("capsule {}: cannot open raw socket {name}: {e}. frostd needs CAP_NET_RAW for sandbox.raw_sockets: \
+                        sudo setcap cap_net_raw=ep \"$(command -v frostd)\"", m.name);
+                }
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                inherit.push(std::os::fd::AsRawFd::as_raw_fd(&fd));
+                spec.push(format!("{name}={}", std::os::fd::AsRawFd::as_raw_fd(&fd)));
+                fds.push(fd);
+            }
+            if !spec.is_empty() {
+                env.push((proto::ENV_RAW_FDS.to_string(), spec.join(",")));
+                self.log(&m.name, &format!("raw sockets granted: {}", m.sandbox.raw_sockets.join(" ")));
+            }
+            fds
+        };
+        #[cfg(target_os = "macos")]
+        if !m.sandbox.raw_sockets.is_empty() {
+            anyhow::bail!("capsule {}: sandbox.raw_sockets is Linux-only (use BPF devices on macOS)", m.name);
+        }
         #[cfg(target_os = "linux")]
         let sched = {
             let (a, b) = UnixStream::pair()?;
@@ -486,6 +528,7 @@ impl Daemon {
             util_busy_ns: 0,
             rt: std::collections::HashMap::new(),
             priority: m.gpu.priority,
+            keep_warm: m.gpu.keep_warm,
         };
         self.slots.lock().unwrap().push(slot.clone());
         self.lanes_tx.send(lane).ok();
@@ -601,8 +644,9 @@ fn control(sock: UnixStream, slot: Arc<Slot>, gpu: Arc<Gpu>) {
 /// Serve one capsule's real-time requests (Linux). Only threads of the capsule's own
 /// process are accepted, parameters must be consistent, and a manifest that declares
 /// `cpu.realtime` caps the request at that budget. Every grant is additionally bounded by
-/// the capsule's RLIMIT_RTTIME (a runaway real-time thread is killed by the kernel), and
-/// is logged.
+/// the capsule's RLIMIT_RTTIME: at the soft limit (3/4 of the budget) fb-core's SIGXCPU
+/// watchdog demotes the runaway thread to SCHED_OTHER and it keeps running; only a thread
+/// that reaches the hard limit anyway is killed by the kernel. Every grant is logged.
 #[cfg(target_os = "linux")]
 fn sched_broker(sock: UnixStream, slot: Arc<Slot>, d: Arc<Daemon>) {
     use fb_core::proto::{SchedReq, SchedResp};
@@ -695,6 +739,7 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
     };
     let mut last_activity = fb_core::time::now_ns();
     let idle_spin_ns = cfg.idle_spin_us * 1000;
+    let serial_render = gpu.serialize_render();
 
     while !stop.load(Ordering::Acquire) {
         let mut added = false;
@@ -805,6 +850,9 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             if l.inflight.len() >= depth {
                 continue;
             }
+            if serial_render && !l.inflight.is_empty() && l.deferred.front().is_some_and(|(d, _, _)| d.kernel == abi::kernel::DRAW_TRIANGLES) {
+                continue; // a held frame waits for the lane's GPU work to finish
+            }
             let mut batch = match gpu.batch_on(&l.queue) {
                 Ok(b) => Some(b),
                 Err(_) => continue,
@@ -844,6 +892,17 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
                 // compute work already batched, draw the frame on its own command buffer, and
                 // end this lane's tick.
                 if j.kernel == abi::kernel::DRAW_TRIANGLES {
+                    // On drivers where a queued frame waits for the kernel to retire the
+                    // previous job, hold the frame until this lane's GPU work is done.
+                    if serial_render && (!l.inflight.is_empty() || !jobs.is_empty()) {
+                        l.deferred.push_front((j, emit, items));
+                        if let Some(b) = batch.take() {
+                            if !jobs.is_empty() {
+                                l.inflight.push_back(Pending { cb: b.commit(), jobs: std::mem::take(&mut jobs), t_seen });
+                            }
+                        }
+                        break;
+                    }
                     if let Some(b) = batch.take() {
                         if !jobs.is_empty() {
                             l.inflight.push_back(Pending {
@@ -911,7 +970,8 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
 
         // 3b) keep-warm pulse
         if let Some((wbuf, wq)) = &warm {
-            if !lanes.is_empty() && now - last_warm > cfg.keepwarm_us * 1000
+            let want = !lanes.is_empty() && (cfg.keepwarm_all || lanes.iter().any(|l| l.keep_warm));
+            if want && now - last_warm > cfg.keepwarm_us * 1000
                 && warm_inflight.as_ref().is_none_or(|f| f.is_done()) {
                     if let Ok(mut b) = gpu.batch_on(wq) {
                         let _ = b.encode(wbuf, Window { off: 1024, len: 1024 }, &warm_job);
@@ -927,17 +987,24 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             continue;
         }
         let busy = lanes.iter().any(|l| !l.inflight.is_empty() || !l.deferred.is_empty());
-        let warming = warm.is_some() && !lanes.is_empty();
-        if busy || warming || fb_core::time::now_ns() - last_activity < idle_spin_ns {
+        if busy || fb_core::time::now_ns() - last_activity < idle_spin_ns {
             std::hint::spin_loop();
             continue;
         }
+        // Keep-warm no longer pins the dispatcher in a spin: park until the next pulse is
+        // due (or a capsule rings the bell).
+        let warming = warm.is_some() && !lanes.is_empty() && (cfg.keepwarm_all || lanes.iter().any(|l| l.keep_warm));
+        let park_ns = if warming {
+            (cfg.keepwarm_us * 1000).saturating_sub(fb_core::time::now_ns().saturating_sub(last_warm)).max(50_000)
+        } else {
+            5_000_000
+        };
         let seen = bell.bell.load(Ordering::Acquire);
         bell.waiters.store(1, Ordering::SeqCst);
         // Re-check after publishing the waiter flag to avoid a lost wakeup.
         let pending = lanes.iter_mut().any(|l| l.submit.available() > 0) || !rx_is_empty(&rx);
         if !pending {
-            fb_core::wait::wait(&bell.bell, seen, 5_000_000);
+            fb_core::wait::wait(&bell.bell, seen, park_ns);
         }
         bell.waiters.store(0, Ordering::SeqCst);
         last_activity = fb_core::time::now_ns();
