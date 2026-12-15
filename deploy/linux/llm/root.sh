@@ -104,6 +104,12 @@ chmod 644 "$ETC/mode-users"
 for d in frost-mode-quantum frost-mode-ai frost-mode-status; do
     install -m 644 "$here/desktop/$d.desktop" "/usr/share/applications/$d.desktop"
 done
+for m in "$here"/man/*.[0-9]; do # `man frost-mode`, `man frost-llm`, `man frost-llm.conf`
+    sec=${m##*.}
+    install -d -m 755 "/usr/share/man/man$sec"
+    install -m 644 "$m" "/usr/share/man/man$sec/"
+done
+command -v mandb >/dev/null && mandb -q 2>/dev/null || true
 install -d -m 755 /usr/share/bash-completion/completions
 install -m 644 "$here/desktop/frost-mode.bash" /usr/share/bash-completion/completions/frost-mode
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true

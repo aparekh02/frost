@@ -4,6 +4,7 @@
 # frost-llm.service.d/10-resources.conf (`frost-llm apply`); GPU access from 20-gpu.conf.
 [Unit]
 Description=Frost local LLM (Ollama, sandboxed)
+Documentation=man:frost-llm(1) man:frost-llm.conf(5)
 After=network-online.target
 Wants=network-online.target frost-llm-warm.service
 

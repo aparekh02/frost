@@ -3,6 +3,7 @@
 # systemd credential (root-owned file, read-only copy for this throwaway user).
 [Unit]
 Description=Frost local LLM API-key gateway
+Documentation=man:frost-llm(1)
 After=frost-llm.service
 Wants=frost-llm.service
 

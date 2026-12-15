@@ -2,6 +2,7 @@
 # same context size and thread count the gateway forces on requests.
 [Unit]
 Description=Frost local LLM: load the model
+Documentation=man:frost-llm(1)
 After=frost-llm.service
 PartOf=frost-llm.service
 

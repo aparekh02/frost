@@ -3,6 +3,7 @@
 # (50-frost-mode.rules allows "start" on this unit only). Output: /var/lib/frost-mode/last.
 [Unit]
 Description=Frost mode: quantum (pause the local LLM and give its memory back)
+Documentation=man:frost-mode(1)
 
 [Service]
 Type=oneshot

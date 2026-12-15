@@ -14,6 +14,7 @@
 #                                    loaded and warm (frost-mode ai). stop/start are aliases.
 #   frost-llm logs                   follow the service logs
 #   sudo frost-llm uninstall [--purge]
+#   More: man frost-llm, man frost-llm.conf, man frost-mode
 set -eu
 
 ETC=/etc/frost-llm
@@ -385,7 +386,8 @@ cmd_uninstall() {
         "$UNITS/frostllm.slice" "$UNITS/frost-llm.service.d" "$UNITS/frostllm.slice.d" \
         /etc/polkit-1/rules.d/50-frost-mode.rules /usr/share/bash-completion/completions/frost-mode \
         /usr/share/applications/frost-mode-quantum.desktop /usr/share/applications/frost-mode-ai.desktop \
-        /usr/share/applications/frost-mode-status.desktop
+        /usr/share/applications/frost-mode-status.desktop \
+        /usr/share/man/man1/frost-mode.1 /usr/share/man/man1/frost-llm.1 /usr/share/man/man5/frost-llm.conf.5
     for c in frost-llm frost-mode; do
         for d in /usr/local/bin /usr/sbin; do
             if [ "$(readlink "$d/$c" 2>/dev/null)" = "$OPT/$c" ]; then rm -f "$d/$c"; fi
@@ -417,6 +419,6 @@ pause | stop) cmd_pause ;;
 resume | start) shift; cmd_resume "$@" ;;
 logs) exec journalctl -u frost-llm -u frost-llm-gateway -u frost-llm-warm -f ;;
 uninstall) shift; cmd_uninstall "$@" ;;
--h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
 *) die "unknown command: $1 (frost-llm help)" ;;
 esac

@@ -5,4 +5,5 @@
 # "frost-llm.slice" as a child of "frost.slice".)
 [Unit]
 Description=Frost local LLM (memory reserved for the model)
+Documentation=man:frost-llm.conf(5) man:frost-llm(1)
 Before=slices.target

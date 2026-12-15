@@ -13,6 +13,7 @@
 #
 # Switching needs no password for the user who installed it (a polkit rule allows starting
 # the two switch units, nothing else); anyone else goes through sudo.
+# More: man frost-mode
 set -u
 MODE_DIR=/var/lib/frost-mode
 STATE=$MODE_DIR/state
@@ -37,9 +38,8 @@ qubits() { # complex64 state vector (8 B per amplitude) plus ~12% working room; 
 }
 model() { m=$(state MODELS); [ -n "$m" ] || m=$(sed -n 's/^FROST_LLM_MODEL=//p' "$RUNTIME" 2>/dev/null); echo "${m:-?}"; }
 
-[ -x "$CTL" ] || die "the local LLM is not installed here (deploy/linux/llm/setup.sh)"
-
 switch() { # switch quantum|ai [--force]
+    [ -x "$CTL" ] || die "the local LLM is not installed here (deploy/linux/llm/setup.sh)"
     to=$1
     shift
     if [ "$to" = quantum ]; then act=pause; else act=resume; fi
@@ -121,6 +121,6 @@ ai | llm)
     ;;
 run) cmd_run "$@" ;;
 history) tail -n "${1:-20}" "$MODE_DIR/history" 2>/dev/null || echo "no switches yet" ;;
--h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
 *) die "unknown command: $cmd (frost-mode help)" ;;
 esac
