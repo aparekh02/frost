@@ -45,6 +45,7 @@ On the Mac mini:
 | Task | Command |
 |---|---|
 | Install everything (once) | `deploy/linux/llm/setup.sh` |
+| Check it's all working (READY / NOT READY) | `deploy/linux/llm/check.sh` (add `--cycle` to also test `frost-mode`) |
 | Update the tools later (keeps model, keys, mode) | `deploy/linux/llm/setup.sh --update` |
 | Which mode, free memory, how many qubits fit | `frost-mode` |
 | Free the model's memory for quantum runs | `frost-mode quantum` |
@@ -444,6 +445,7 @@ In this repository:
 | Path | What |
 |---|---|
 | `setup.sh` | user-facing installer (`--update` for tools only) |
+| `check.sh` | post-install checks with a READY / NOT READY verdict |
 | `root.sh` | the root half, run by `setup.sh` through pkexec |
 | `frost-llm`, `frost-mode` | the commands (POSIX sh) |
 | `gateway.py`, `test_gateway.py` | the gateway and its tests |
@@ -507,7 +509,9 @@ real run is on the mini.
 - **Units:** `systemd-analyze verify` and `security` on every unit, plus the polkit rule's
   decisions.
 
-**Check on the mini after setup:**
+**Check on the mini after setup:** `deploy/linux/llm/check.sh --cycle` runs all of the
+following and ends with READY or NOT READY. It never prints a key, so its output is safe to
+share. By hand:
 
 1. `frost-llm status`: the model is loaded and its memory sits between the reservation and
    the cap.
