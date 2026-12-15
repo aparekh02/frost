@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Frost: Mode status
+GenericName=Which mode the Mac mini is in
+Comment=Show whether the AI model or quantum runs have the memory, and how many qubits fit
+Exec=frost-mode status --notify
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Utility;
+Keywords=frost;status;memory;qubits;llm;

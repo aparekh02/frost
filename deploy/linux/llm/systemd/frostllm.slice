@@ -1,0 +1,8 @@
+# Top-level slice for the local LLM. Memory protection (memory.min) is capped by the parent
+# cgroup's, so the model's reservation lives on this slice directly under the root cgroup,
+# not in system.slice (which reserves nothing). `frost-llm apply` writes the sizes into
+# frostllm.slice.d/10-resources.conf. (No dash in the name: systemd would read
+# "frost-llm.slice" as a child of "frost.slice".)
+[Unit]
+Description=Frost local LLM (memory reserved for the model)
+Before=slices.target

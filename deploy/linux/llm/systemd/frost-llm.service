@@ -1,0 +1,71 @@
+# Ollama, sandboxed. Listens on 127.0.0.1:11434 only; other devices come in through
+# frost-llm-gateway (API keys) published to the tailnet by `tailscale serve`.
+# Resources (reserved/maximum memory, cores, context) come from the generated drop-in
+# frost-llm.service.d/10-resources.conf (`frost-llm apply`); GPU access from 20-gpu.conf.
+[Unit]
+Description=Frost local LLM (Ollama, sandboxed)
+After=network-online.target
+Wants=network-online.target frost-llm-warm.service
+
+# Paused by `frost-mode quantum` (frost-llm pause): stay down until `frost-mode ai`,
+# across reboots and whatever else would start it.
+ConditionPathExists=!/var/lib/frost-mode/llm.paused
+
+[Service]
+Type=exec
+Slice=frostllm.slice
+ExecStart=/opt/frost-llm/bin/ollama serve
+Environment=HOME=/var/lib/frost-llm
+Environment=OLLAMA_HOST=127.0.0.1:11434
+Environment=OLLAMA_MODELS=/var/lib/frost-llm/models
+# One resident model, kept loaded, one request at a time (requests queue): the memory the
+# model needs is fixed and known, which is what makes the reservation meaningful.
+Environment=OLLAMA_KEEP_ALIVE=-1
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_MAX_QUEUE=64
+EnvironmentFile=-/etc/frost-llm/ollama.env
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+
+# --- identity and storage: a throwaway user that owns only its model directory
+DynamicUser=yes
+StateDirectory=frost-llm
+StateDirectoryMode=0700
+UMask=0077
+
+# --- sandbox
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# No network beyond this machine: the model server cannot phone home or be reached from
+# outside. `frost-llm pull` lifts this for the duration of a download only.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

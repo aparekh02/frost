@@ -1,0 +1,34 @@
+# Loads the model into its reserved memory at boot/restart (and keeps it there), with the
+# same context size and thread count the gateway forces on requests.
+[Unit]
+Description=Frost local LLM: load the model
+After=frost-llm.service
+PartOf=frost-llm.service
+
+# Paused by `frost-mode quantum` (frost-llm pause): stay down until `frost-mode ai`,
+# across reboots and whatever else would start it.
+ConditionPathExists=!/var/lib/frost-mode/llm.paused
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/frost-llm/runtime.env
+ExecStart=/usr/bin/python3 -I /opt/frost-llm/gateway.py warm --model ${FROST_LLM_MODEL} --ctx ${FROST_LLM_CTX} --threads ${FROST_LLM_THREADS} --wait 180
+TimeoutStartSec=600
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

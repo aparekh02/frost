@@ -1,0 +1,12 @@
+// frost-mode: let the desktop user switch the Mac mini between quantum and AI mode without
+// a password. Only "start" on the two fixed switch units; nothing else about the LLM or any
+// other unit. @USER@ is filled in by root.sh.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "@USER@" &&
+        action.lookup("verb") == "start" &&
+        (action.lookup("unit") == "frost-mode-quantum.service" ||
+         action.lookup("unit") == "frost-mode-ai.service")) {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,40 @@
+# frost-mode quantum: pause the local LLM and give its memory back.
+# A fixed action, so a polkit rule can let the desktop user trigger it without a password
+# (50-frost-mode.rules allows "start" on this unit only). Output: /var/lib/frost-mode/last.
+[Unit]
+Description=Frost mode: quantum (pause the local LLM and give its memory back)
+
+[Service]
+Type=oneshot
+Environment=FROST_MODE_BY=frost-mode
+ExecStart=/bin/sh /opt/frost-llm/frost-llm pause
+StandardOutput=truncate:/var/lib/frost-mode/last
+StandardError=inherit
+TimeoutStartSec=300
+UMask=0022
+# Root only to ask systemd (over D-Bus) to stop/start frost-llm; no capabilities, writes
+# nothing but its state, talks to nothing but localhost.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/frost-mode
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

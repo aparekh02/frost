@@ -1,0 +1,126 @@
+#!/bin/sh
+# frost-mode: give this Mac mini's memory to the local AI model or to quantum (CUDA-Q) runs.
+#
+#   frost-mode                  which mode, how much memory is free, how many qubits fit now
+#   frost-mode quantum          pause the AI model and give its memory back; it stays paused
+#                               (also across reboots) until frost-mode ai
+#   frost-mode ai [--force]     bring the model back as it was: same model, context size and
+#                               threads, loaded and warm before this returns
+#   frost-mode run CMD [ARG..]  quantum mode for one command, then back to AI mode (also if
+#                               the command fails or you press Ctrl-C)
+#   frost-mode history [N]      when it switched, and who switched it
+#   --notify                    also show a desktop notification (the menu entries use it)
+#
+# Switching needs no password for the user who installed it (a polkit rule allows starting
+# the two switch units, nothing else); anyone else goes through sudo.
+set -u
+MODE_DIR=/var/lib/frost-mode
+STATE=$MODE_DIR/state
+PAUSED=$MODE_DIR/llm.paused
+ALLOWED=/etc/frost-llm/mode-users
+RUNTIME=/etc/frost-llm/runtime.env
+CTL=/opt/frost-llm/frost-llm
+notify=""
+
+note() { # note TITLE BODY [urgency]
+    [ -n "$notify" ] && command -v notify-send >/dev/null 2>&1 &&
+        notify-send -a Frost -u "${3:-normal}" -i applications-science "$1" "$2" 2>/dev/null
+    return 0
+}
+die() { echo "frost-mode: $*" >&2; note "Frost" "$*" critical; exit 1; }
+state() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n1; }
+mode() { if [ -e "$PAUSED" ]; then echo quantum; else echo ai; fi; }
+avail() { awk '/^MemAvailable:/{print $2*1024}' /proc/meminfo; }
+gib() { case "$1" in '' | *[!0-9]*) echo "-" ;; *) awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}' ;; esac; }
+qubits() { # complex64 state vector (8 B per amplitude) plus ~12% working room; the engine stops at 30
+    awk -v b="$1" 'BEGIN{n=0; while (n < 30 && 2^(n+1)*8*1.125 <= b) n++; print n}'
+}
+model() { m=$(state MODELS); [ -n "$m" ] || m=$(sed -n 's/^FROST_LLM_MODEL=//p' "$RUNTIME" 2>/dev/null); echo "${m:-?}"; }
+
+[ -x "$CTL" ] || die "the local LLM is not installed here (deploy/linux/llm/setup.sh)"
+
+switch() { # switch quantum|ai [--force]
+    to=$1
+    shift
+    if [ "$to" = quantum ]; then act=pause; else act=resume; fi
+    if [ "$(id -u)" = 0 ]; then
+        sh "$CTL" "$act" "$@"
+        return
+    fi
+    if [ $# -eq 0 ] && grep -qx "$(id -un)" "$ALLOWED" 2>/dev/null; then
+        # No password: polkit lets this user start exactly these two units.
+        if err=$(systemctl start "frost-mode-$to.service" 2>&1); then
+            cat "$MODE_DIR/last" 2>/dev/null
+            return 0
+        fi
+        case "$err" in
+        *"Job for"*) cat "$MODE_DIR/last" >&2 2>/dev/null ;; # the switch ran and failed: its own words
+        *) echo "$err" >&2 ;;
+        esac
+        return 1
+    fi
+    if [ -t 0 ]; then sudo "$CTL" "$act" "$@"; else pkexec "$CTL" "$act" "$@"; fi
+}
+
+cmd_status() {
+    a=$(avail)
+    if [ "$(mode)" = quantum ]; then
+        echo "mode:   QUANTUM since $(state SINCE): the AI model is paused, its memory is free"
+        echo "saved:  $(model) (ctx $(state CTX), threads $(state THREADS)): frost-mode ai brings it back"
+        summary="Quantum mode: up to $(qubits "$a") qubits ($(gib "$a") free). AI model paused."
+    else
+        used=$(systemctl show -p MemoryCurrent --value frost-llm.service 2>/dev/null)
+        act=$(systemctl is-active frost-llm.service 2>/dev/null)
+        echo "mode:   AI: the model holds its memory ($(gib "$used") in use, service ${act:-unknown})"
+        echo "model:  $(model): frost-mode quantum frees its memory"
+        summary="AI mode: $(model) loaded ($(gib "$used")). $(gib "$a") free, up to $(qubits "$a") qubits."
+    fi
+    echo "free:   $(gib "$a") available: up to $(qubits "$a") qubits right now (30 needs about 9 GiB)"
+    note "Frost" "$summary"
+}
+
+cmd_run() {
+    [ $# -gt 0 ] || die "usage: frost-mode run COMMAND [ARGS...]"
+    if [ "$(mode)" = quantum ]; then # already in quantum mode: run it and leave the mode alone
+        "$@"
+        exit $?
+    fi
+    switch quantum || die "could not switch to quantum mode; nothing was run"
+    back() {
+        trap - EXIT INT TERM HUP
+        echo "frost-mode: back to AI mode..." >&2
+        switch ai >&2 || echo "frost-mode: could not bring the model back; run: frost-mode ai" >&2
+    }
+    trap back EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    echo "frost-mode: running in quantum mode ($(gib "$(avail)") free): $*" >&2
+    "$@"
+    exit $?
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+if [ "$cmd" != run ]; then # --notify anywhere (except inside a run command line)
+    for a; do
+        shift
+        if [ "$a" = --notify ]; then notify=1; else set -- "$@" "$a"; fi
+    done
+fi
+
+case "$cmd" in
+status | "") cmd_status ;;
+quantum | q)
+    if out=$(switch quantum); then echo "$out"; note "Frost: quantum mode" "$(echo "$out" | head -n1)"
+    else die "could not switch to quantum mode"; fi
+    ;;
+ai | llm)
+    if out=$(switch ai "$@"); then echo "$out"; note "Frost: AI mode" "$(echo "$out" | tail -n1)"
+    else die "the AI model was not brought back (reason above)"; fi
+    ;;
+run) cmd_run "$@" ;;
+history) tail -n "${1:-20}" "$MODE_DIR/history" 2>/dev/null || echo "no switches yet" ;;
+-h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command: $cmd (frost-mode help)" ;;
+esac

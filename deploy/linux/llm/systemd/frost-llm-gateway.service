@@ -1,0 +1,53 @@
+# API-key gateway in front of Ollama: 127.0.0.1:11435, published to the tailnet by
+# `tailscale serve`. The keys file holds SHA-256 digests only and reaches the service as a
+# systemd credential (root-owned file, read-only copy for this throwaway user).
+[Unit]
+Description=Frost local LLM API-key gateway
+After=frost-llm.service
+Wants=frost-llm.service
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/frost-llm/runtime.env
+ExecStart=/usr/bin/python3 -I /opt/frost-llm/gateway.py serve --listen 127.0.0.1:11435 --upstream http://127.0.0.1:11434 --ctx ${FROST_LLM_CTX} --threads ${FROST_LLM_THREADS}
+LoadCredential=api-keys:/etc/frost-llm/api-keys
+Restart=always
+RestartSec=2
+MemoryMax=256M
+TasksMax=128
+
+DynamicUser=yes
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

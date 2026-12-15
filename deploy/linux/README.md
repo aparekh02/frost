@@ -90,3 +90,11 @@ fences signal ~150–250 µs late (completion word), clip-space Y is flipped (st
 calibration), and queued frames wait for the kernel to retire the previous job (frames are
 submitted one at a time). The shared-memory race once blamed on this driver was a naga bug
 (subgroup-scoped `barrier()`), fixed in `fb-gpu`.
+
+## Remote access and the local LLM
+
+- `remote/`: reach the mini from anywhere over Tailscale (SSH, KDE desktop, Frost Console).
+  See `remote/README.md`.
+- `llm/`: run Ollama with `qwen3.5:2b` (OpenUltron's local model) in a sandbox, with memory
+  reserved for it, behind an API key on your tailnet. `llm/setup.sh`; see `llm/README.md`.
+  `frost-mode quantum` / `frost-mode ai` hands that memory to quantum runs and back.
