@@ -1,0 +1,12 @@
+name = "cuda-ai"
+exec = "../target/release/cuda-ai"
+args = ["--tokens", "200"]
+[cpu]
+class = "performance"
+[memory]
+limit_mb = 1024
+[gpu]
+arena_mb = 16
+[sandbox]
+# Trusted compute capsule: fb-cuda owns its GPU device in-process (like cuda-quantum).
+gpu_direct = true

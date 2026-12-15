@@ -2,15 +2,21 @@
 name = "fb-cuda"
 version.workspace = true
 edition.workspace = true
-description = "A CUDA-compatible runtime for Apple Silicon, backed by Metal."
+description = "A CUDA-compatible runtime for Apple Silicon: Metal on macOS, Vulkan on Linux."
 
 [lib]
 # cdylib so a drop-in libcuda-style shared library can be produced:
-#   cargo build -p fb-cuda --release   ->   target/release/libfb_cuda.dylib
+#   cargo build -p fb-cuda --release   ->   target/release/libfb_cuda.dylib (macOS)
+#                                           target/release/libfb_cuda.so    (Linux)
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSString", "NSError"] }
 objc2-metal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fb-gpu.workspace = true

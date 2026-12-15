@@ -50,8 +50,8 @@ fn time_sgemm(rt: &CudaRuntime, backend: GemmBackend, m: usize, n: usize, k: usi
 }
 
 fn bench_gemm(rt: &CudaRuntime) {
-    println!("\n== Matrix multiply (f32)  —  Metal GPU vs ARM/AMX (Accelerate) vs naive CPU ==");
-    println!("{:>10}  {:>10}  {:>10}  {:>11}  {:>12}", "size", "GPU ms", "AMX ms", "naive ms", "auto picks");
+    println!("\n== Matrix multiply (f32)  —  GPU vs ARM CPU (AMX via Accelerate on macOS, NEON on Linux) vs naive CPU ==");
+    println!("{:>10}  {:>10}  {:>10}  {:>11}  {:>12}", "size", "GPU ms", "ARM ms", "naive ms", "auto picks");
     for &sz in &[64usize, 128, 256, 512, 1024, 2048, 3072, 4096] {
         let (m, n, k) = (sz, sz, sz);
         let a = vec![0.01f32; m * k];
@@ -76,7 +76,7 @@ fn bench_gemm(rt: &CudaRuntime) {
             f64::NAN // too slow to bother
         };
 
-        let pick = if amx_ms <= gpu_ms { "AMX" } else { "GPU" };
+        let pick = if amx_ms <= gpu_ms { "ARM" } else { "GPU" };
         println!("{:>10}  {:>10.3}  {:>10.3}  {:>11.3}  {:>12}", format!("{sz}³"), gpu_ms, amx_ms, naive_ms, pick);
         rt.free(da).unwrap();
         rt.free(db).unwrap();
@@ -195,8 +195,8 @@ fn cpu_qft_ms(n: u32) -> f64 {
 }
 
 fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
-    println!("\n== CUDA-Q-style QFT (statevector)  —  GPU vs CPU ==");
-    println!("{:>8}  {:>12}  {:>12}  {:>9}", "qubits", "GPU ms", "CPU ms", "speedup");
+    println!("\n== CUDA-Q-style QFT (statevector)  —  fb-cuda vs a naive f64 CPU loop ==");
+    println!("{:>8}  {:>12}  {:>12}  {:>9}  {:>7}  {}", "qubits", "fb-cuda ms", "naive ms", "speedup", "passes", "engine");
     // Warmup: compile the quantum gate pipeline once so timings below are steady-state.
     {
         let mut w = QuantumState::new(rt, 4).unwrap();
@@ -204,7 +204,7 @@ fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
         w.cphase(1, 0, 0.5).unwrap();
         w.flush().unwrap();
     }
-    for &n in &[12u32, 16, 20] {
+    for &n in &[12u32, 16, 20, 22] {
         let t = Instant::now();
         let mut q = QuantumState::new(rt, n).unwrap();
         for j in 0..n {
@@ -218,7 +218,15 @@ fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
         let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let cpu_ms = cpu_qft_ms(n);
-        println!("{:>8}  {:>12.3}  {:>12.3}  {:>8.1}x", n, gpu_ms, cpu_ms, cpu_ms / gpu_ms);
+        println!(
+            "{:>8}  {:>12.3}  {:>12.3}  {:>8.1}x  {:>7}  {}",
+            n,
+            gpu_ms,
+            cpu_ms,
+            cpu_ms / gpu_ms,
+            q.stats().sweeps,
+            q.engine_name()
+        );
     }
 }
 

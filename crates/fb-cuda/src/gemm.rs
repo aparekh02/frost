@@ -1,4 +1,5 @@
-//! Optimized single-precision matrix multiply on Metal — the hot path for AI and the
+//! Optimized single-precision matrix multiply (Metal on macOS; a tiled GLSL kernel on
+//! Linux, see `vulkan.rs`) — the hot path for AI and the
 //! backing for the cuBLAS-compatible `cublasSgemm` in [`crate::driver`].
 //!
 //! Two kernels:
@@ -11,15 +12,6 @@
 //! All matrices are row-major and packed (the Rust-facing convention). cuBLAS's
 //! column-major convention is handled by the shim in [`crate::driver`] via argument
 //! swapping, so no data is transposed.
-
-use crate::{CudaRuntime, Dev, DevicePtr, Pipe};
-use anyhow::{anyhow, Result};
-use objc2::rc::Retained;
-use objc2_foundation::NSString;
-use objc2_metal::*;
-use std::ffi::c_void;
-use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
 
 /// Which hardware runs a GEMM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +26,22 @@ pub enum GemmBackend {
     /// Always the ARM CPU / AMX (Accelerate); falls back to GPU if Accelerate is absent.
     Cpu = 2,
 }
+
+#[cfg(target_os = "macos")]
+pub use metal_impl::GemmKernels;
+
+#[cfg(target_os = "macos")]
+mod metal_impl {
+use crate::metal::{Dev, Pipe};
+use crate::{CudaRuntime, DevicePtr};
+use anyhow::{anyhow, Result};
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use super::GemmBackend;
 
 /// Must match `struct GemmParams` in the MSL below (all 4-byte fields, 20 bytes total).
 #[repr(C)]
@@ -277,4 +285,5 @@ impl CudaRuntime {
     pub fn has_simd_gemm(&self) -> bool {
         self.gemm_kernels().map(|k| k.simd.is_some()).unwrap_or(false)
     }
+}
 }

@@ -6,6 +6,18 @@
 //! multiple of the page size, Metal can wrap it zero-copy with
 //! `newBufferWithBytesNoCopy`, so CPU (in either process) and GPU all see the same
 //! physical pages of unified memory.
+//!
+//! **Linux split arenas.** A Vulkan driver without `VK_EXT_external_memory_host` (Asahi's
+//! Honeykrisp) can't wrap an existing mapping, so on Linux the arena is two mappings laid
+//! back to back in one reserved VA range — identical offsets, identical ABI:
+//!
+//! ```text
+//!   [0, data_off)          control: header + rings   memfd/tmpfs page(s)  (FROST_ARENA_FD)
+//!   [data_off, arena_len)  data region               GPU dma-buf          (FROST_ARENA_DATA_FD)
+//! ```
+//!
+//! The GPU only ever sees the data region (it can't even address the rings), and the
+//! doorbell words stay in ordinary shared pages where a futex can key on them.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
@@ -16,6 +28,9 @@ pub struct Arena {
     ptr: *mut u8,
     len: usize,
     fd: OwnedFd,
+    /// Linux split arena: the fd backing `[ctl_len, len)` (a dma-buf).
+    data_fd: Option<OwnedFd>,
+    ctl_len: usize,
 }
 
 unsafe impl Send for Arena {}
@@ -53,6 +68,10 @@ impl Arena {
         Self::map(fd, st.st_size as usize)
     }
 
+    /// Map `len` bytes of an owned shared-memory fd (memfd, dma-buf, file) as an arena.
+    pub fn from_owned(fd: OwnedFd, len: usize) -> Result<Arena> {
+        Self::map(fd, len)
+    }
     fn map(fd: OwnedFd, len: usize) -> Result<Arena> {
         let ptr = unsafe {
             libc::mmap(
@@ -67,7 +86,58 @@ impl Arena {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("mmap arena");
         }
-        Ok(Arena { ptr: ptr as *mut u8, len, fd })
+        Ok(Arena { ptr: ptr as *mut u8, len, fd, data_fd: None, ctl_len: len })
+    }
+
+    /// Compose a split arena: `ctl` (page-aligned length `ctl_len`) followed immediately by
+    /// `data` (length `data_len`), both `MAP_SHARED`, in one contiguous VA range.
+    pub fn compose(ctl: OwnedFd, ctl_len: usize, data: OwnedFd, data_len: usize) -> Result<Arena> {
+        let page = crate::page_size();
+        anyhow::ensure!(ctl_len.is_multiple_of(page) && data_len.is_multiple_of(page), "split arena parts must be page aligned");
+        let len = ctl_len + data_len;
+        unsafe {
+            let base = libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            if base == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error()).context("reserve arena VA");
+            }
+            let rw = libc::PROT_READ | libc::PROT_WRITE;
+            let a = libc::mmap(base, ctl_len, rw, libc::MAP_SHARED | libc::MAP_FIXED, ctl.as_raw_fd(), 0);
+            let b = if a == libc::MAP_FAILED {
+                a
+            } else {
+                libc::mmap((base as *mut u8).add(ctl_len) as *mut _, data_len, rw, libc::MAP_SHARED | libc::MAP_FIXED, data.as_raw_fd(), 0)
+            };
+            if a == libc::MAP_FAILED || b == libc::MAP_FAILED {
+                let e = std::io::Error::last_os_error();
+                libc::munmap(base, len);
+                return Err(e).context("mmap split arena");
+            }
+            Ok(Arena { ptr: base as *mut u8, len, fd: ctl, data_fd: Some(data), ctl_len })
+        }
+    }
+
+    /// Map a split arena from two inherited fds (sizes from fstat; a dma-buf reports its size).
+    pub fn from_split_fds(ctl: RawFd, data: RawFd) -> Result<Arena> {
+        let size = |fd: RawFd| -> Result<usize> {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                bail!("fstat arena fd {fd}: {}", std::io::Error::last_os_error());
+            }
+            Ok(st.st_size as usize)
+        };
+        let (cl, dl) = (size(ctl)?, size(data)?);
+        let (ctl, data) = unsafe { (OwnedFd::from_raw_fd(ctl), OwnedFd::from_raw_fd(data)) };
+        Self::compose(ctl, cl, data, dl)
+    }
+
+    /// The fd backing the data region of a split arena (to hand to a capsule).
+    pub fn data_fd(&self) -> Option<RawFd> {
+        self.data_fd.as_ref().map(|f| f.as_raw_fd())
+    }
+
+    /// Length of the control (CPU-only) part; equals `len()` for a plain arena.
+    pub fn ctl_len(&self) -> usize {
+        self.ctl_len
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
@@ -86,7 +156,8 @@ impl Arena {
     /// Wire the pages so they never page out / compress (needs memory headroom,
     /// subject to RLIMIT_MEMLOCK).
     pub fn lock(&self) -> Result<()> {
-        if unsafe { libc::mlock(self.ptr as *const _, self.len) } != 0 {
+        // A split arena's data region is GPU memory the driver already keeps resident.
+        if unsafe { libc::mlock(self.ptr as *const _, self.ctl_len) } != 0 {
             bail!("mlock: {}", std::io::Error::last_os_error());
         }
         Ok(())

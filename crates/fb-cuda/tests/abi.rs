@@ -26,8 +26,8 @@ fn driver_api_vadd_end_to_end() {
         assert_eq!(cuDeviceGet(&mut dev, 0), CUDA_SUCCESS);
 
         let mut name = [0u8; 64];
-        assert_eq!(cuDeviceGetName(name.as_mut_ptr() as *mut i8, 64, dev), CUDA_SUCCESS);
-        let dev_name = std::ffi::CStr::from_ptr(name.as_ptr() as *const i8).to_string_lossy();
+        assert_eq!(cuDeviceGetName(name.as_mut_ptr() as *mut std::ffi::c_char, 64, dev), CUDA_SUCCESS);
+        let dev_name = std::ffi::CStr::from_ptr(name.as_ptr() as *const std::ffi::c_char).to_string_lossy();
         println!("driver reports device: {dev_name}");
         assert!(!dev_name.is_empty());
 

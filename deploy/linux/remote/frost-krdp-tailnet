@@ -1,0 +1,23 @@
+#!/bin/sh
+# Start KDE's RDP server bound to this machine's Tailscale address only, using Plasma's
+# privileged screencast/input protocols (no portal prompt, so unattended access works).
+# Login: your normal Linux username and password (krdpserverrc SystemUserEnabled=true).
+set -eu
+ip=$(tailscale ip -4 2>/dev/null | head -n1)
+if [ -z "$ip" ]; then
+    echo "tailscale is not up yet; systemd will retry" >&2
+    exit 1
+fi
+# KRdp needs a TLS certificate. Make a self-signed one (10 years) if it is missing or
+# expires within 30 days; keep the previous pair as *.old.
+d="${XDG_DATA_HOME:-$HOME/.local/share}/krdpserver"
+crt="$d/krdp.crt" key="$d/krdp.key"
+if ! openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null 2>&1; then
+    mkdir -p "$d"
+    [ -e "$crt" ] && mv -f "$crt" "$crt.old"
+    [ -e "$key" ] && mv -f "$key" "$key.old"
+    (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$key" -out "$crt" -days 3650 -subj "/CN=$(hostname -s)" >/dev/null 2>&1)
+    echo "generated new KRdp certificate $crt" >&2
+fi
+exec /usr/bin/krdpserver --plasma --address "$ip" --port 3389 --certificate "$crt" --certificate-key "$key" "$@"

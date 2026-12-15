@@ -43,9 +43,12 @@ pub struct Config {
     pub quiet: bool,
     /// Poll phys_footprint and SIGKILL capsules over their limit (backs up jetsam).
     pub watchdog: bool,
-    /// While capsules are attached, submit a tiny GPU pulse this often (0 = off) so the
-    /// GPU doesn't drop into a low power state between sparse latency-critical jobs.
+    /// Keep-warm pulse interval. Pulses run while a capsule with `gpu.keep_warm` is
+    /// attached (every capsule, if `--keepwarm-us` was given explicitly), so the GPU
+    /// doesn't drop into a low power state between sparse latency-critical jobs.
     pub keepwarm_us: u64,
+    /// `--keepwarm-us` given: pulse for every attached capsule, not only `keep_warm` ones.
+    pub keepwarm_all: bool,
     /// Preemption by slicing: while a higher-priority capsule is active, splittable jobs
     /// from lower-priority capsules are cut into chunks of about this much GPU time.
     pub slice_us: u64,
@@ -53,18 +56,35 @@ pub struct Config {
     pub active_window_us: u64,
 }
 
+/// Where per-capsule roots and the bell page live: `/private/tmp/frost-$UID` on macOS;
+/// `$XDG_RUNTIME_DIR/frost` (a private per-user tmpfs) or `/tmp/frost-$UID` on Linux.
+fn default_run_dir(uid: u32) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(format!("/private/tmp/frost-{uid}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(d) if Path::new(&d).is_dir() => Path::new(&d).join("frost"),
+            _ => PathBuf::from(format!("/tmp/frost-{uid}")),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let uid = unsafe { libc::getuid() };
         Config {
-            run_dir: PathBuf::from(format!("/private/tmp/frost-{uid}")),
+            run_dir: default_run_dir(uid),
             idle_spin_us: 2000,
             max_batch: 64,
             realtime_dispatcher: false,
             working_set_fraction: 0.6,
             quiet: false,
             watchdog: true,
-            keepwarm_us: 0,
+            keepwarm_us: 1000,
+            keepwarm_all: false,
             slice_us: 100,
             active_window_us: 20_000,
         }
@@ -182,6 +202,8 @@ struct Lane {
     priority: i32,
     /// Max command buffers this capsule may have on the GPU at once (occupancy cap).
     max_inflight: usize,
+    /// Manifest `gpu.keep_warm`.
+    keep_warm: bool,
     /// Rolling GPU-utilization window: busy ns accumulated since `util_win_start`.
     util_win_start: u64,
     util_busy_ns: u64,
@@ -284,7 +306,9 @@ impl Daemon {
 
         // ---- arena: create, lay out, unlink (fd-only), wire, prefault
         let apath = dir.join("arena");
-        let arena = Arena::create(&apath, layout.arena_len)?;
+        // macOS: one file-backed mapping wrapped zero-copy by Metal. Linux: a memfd for the
+        // control pages + a GPU dma-buf for the data region, mapped contiguously.
+        let (arena, gbuf) = self.gpu.create_arena(&apath, layout.data_off, layout.arena_len)?;
         std::fs::remove_file(&apath).ok();
         unsafe {
             let base = arena.as_ptr();
@@ -307,7 +331,6 @@ impl Daemon {
                 self.log(&m.name, &format!("warning: could not wire arena: {e}"));
             }
         }
-        let gbuf = unsafe { self.gpu.wrap(arena.as_ptr(), arena.len())? };
         let queue = self.gpu.new_queue()?;
 
         // ---- control socket
@@ -334,24 +357,81 @@ impl Daemon {
             layout,
         });
 
-        let env = vec![
+        let mut env = vec![
             (proto::ENV_CTL_FD.to_string(), theirs.as_raw_fd().to_string()),
             (proto::ENV_ARENA_FD.to_string(), slot.arena.fd().to_string()),
             (proto::ENV_BELL_FD.to_string(), self.bell.fd().to_string()),
             (proto::ENV_CAPSULE.to_string(), m.name.clone()),
             (proto::ENV_ROOT.to_string(), root.display().to_string()),
         ];
+        let mut inherit = vec![theirs.as_raw_fd(), slot.arena.fd(), self.bell.fd()];
+        if let Some(dfd) = slot.arena.data_fd() {
+            env.push((proto::ENV_ARENA_DATA_FD.to_string(), dfd.to_string()));
+            inherit.push(dfd);
+        }
+        // Linux: a capsule cannot raise its own scheduling class (no CAP_SYS_NICE, and it
+        // never sees D-Bus); real-time requests go over this channel to frostd, which
+        // checks them and grants via SCHED_DEADLINE / SCHED_FIFO / rtkit. (On macOS any
+        // thread may request the Mach real-time band itself.)
+        // Raw sockets (scanners, packet capture): opened here with the broker's
+        // CAP_NET_RAW and inherited; the sandboxed capsule could never open them itself.
+        #[cfg(target_os = "linux")]
+        let _raw: Vec<std::os::fd::OwnedFd> = {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let mut fds = Vec::new();
+            let mut spec = Vec::new();
+            if !m.sandbox.raw_sockets.is_empty() && !m.sandbox.network {
+                anyhow::bail!("capsule {}: sandbox.raw_sockets needs sandbox.network = true", m.name);
+            }
+            for name in &m.sandbox.raw_sockets {
+                let Some(&(_, dom, ty, proto)) = proto::RAW_SOCKET_KINDS.iter().find(|k| k.0 == name) else {
+                    anyhow::bail!("capsule {}: unknown raw socket kind {name:?} (one of: {})", m.name,
+                        proto::RAW_SOCKET_KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(" "));
+                };
+                let fd = unsafe { libc::socket(dom, ty | libc::SOCK_CLOEXEC, proto) };
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    anyhow::bail!("capsule {}: cannot open raw socket {name}: {e}. frostd needs CAP_NET_RAW for sandbox.raw_sockets: \
+                        sudo setcap cap_net_raw=ep \"$(command -v frostd)\"", m.name);
+                }
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                inherit.push(std::os::fd::AsRawFd::as_raw_fd(&fd));
+                spec.push(format!("{name}={}", std::os::fd::AsRawFd::as_raw_fd(&fd)));
+                fds.push(fd);
+            }
+            if !spec.is_empty() {
+                env.push((proto::ENV_RAW_FDS.to_string(), spec.join(",")));
+                self.log(&m.name, &format!("raw sockets granted: {}", m.sandbox.raw_sockets.join(" ")));
+            }
+            fds
+        };
+        #[cfg(target_os = "macos")]
+        if !m.sandbox.raw_sockets.is_empty() {
+            anyhow::bail!("capsule {}: sandbox.raw_sockets is Linux-only (use BPF devices on macOS)", m.name);
+        }
+        #[cfg(target_os = "linux")]
+        let sched = {
+            let (a, b) = UnixStream::pair()?;
+            env.push((proto::ENV_SCHED_FD.to_string(), b.as_raw_fd().to_string()));
+            inherit.push(b.as_raw_fd());
+            Some((a, b))
+        };
         let mut child = fb_capsule::spawn(fb_capsule::SpawnSpec {
             manifest: &m,
             exec,
             root: root.clone(),
-            inherit: vec![theirs.as_raw_fd(), slot.arena.fd(), self.bell.fd()],
+            inherit,
             env,
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
         })?;
         drop(theirs);
         let pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        let sched = sched.map(|(a, b)| {
+            drop(b);
+            a
+        });
         slot.pid.store(pid, Ordering::Release);
         self.log(&m.name, &format!("started pid={pid} qos={:?} arena={}MiB prio={} gpu_cap={}% max_inflight={}", fb_capsule::qos_for(m.cpu.class), layout.arena_len >> 20, m.gpu.priority, m.gpu.budget_ms_per_sec() / 10, m.gpu.max_inflight));
 
@@ -415,6 +495,12 @@ impl Daemon {
             let gpu = self.gpu.clone();
             th.push(std::thread::spawn(move || control(ours, slot, gpu)));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(sock) = sched {
+            let slot = slot.clone();
+            let d = self.clone();
+            th.push(std::thread::spawn(move || sched_broker(sock, slot, d)));
+        }
         self.threads.lock().unwrap().extend(th);
 
         let lane = Lane {
@@ -442,6 +528,7 @@ impl Daemon {
             util_busy_ns: 0,
             rt: std::collections::HashMap::new(),
             priority: m.gpu.priority,
+            keep_warm: m.gpu.keep_warm,
         };
         self.slots.lock().unwrap().push(slot.clone());
         self.lanes_tx.send(lane).ok();
@@ -554,6 +641,42 @@ fn control(sock: UnixStream, slot: Arc<Slot>, gpu: Arc<Gpu>) {
     }
 }
 
+/// Serve one capsule's real-time requests (Linux). Only threads of the capsule's own
+/// process are accepted, parameters must be consistent, and a manifest that declares
+/// `cpu.realtime` caps the request at that budget. Every grant is additionally bounded by
+/// the capsule's RLIMIT_RTTIME: at the soft limit (3/4 of the budget) fb-core's SIGXCPU
+/// watchdog demotes the runaway thread to SCHED_OTHER and it keeps running; only a thread
+/// that reaches the hard limit anyway is killed by the kernel. Every grant is logged.
+#[cfg(target_os = "linux")]
+fn sched_broker(sock: UnixStream, slot: Arc<Slot>, d: Arc<Daemon>) {
+    use fb_core::proto::{SchedReq, SchedResp};
+    let Ok(mut w) = sock.try_clone() else { return };
+    let mut r = BufReader::new(sock);
+    while let Ok(Some(req)) = proto::recv::<_, SchedReq>(&mut r) {
+        let SchedReq::Realtime { tid, period_ns, computation_ns, constraint_ns } = req;
+        let pid = slot.pid.load(Ordering::Acquire);
+        let over_budget = slot.manifest.cpu.realtime.is_some_and(|rt| computation_ns > rt.computation_us * 1000 || (period_ns != 0 && rt.period_us != 0 && computation_ns * rt.period_us * 1000 > rt.computation_us * 1000 * period_ns));
+        let resp = if over_budget {
+            SchedResp::Error { msg: "request exceeds the manifest's cpu.realtime budget".into() }
+        } else if tid <= 0 || !Path::new(&format!("/proc/{pid}/task/{tid}")).exists() {
+            SchedResp::Error { msg: format!("thread {tid} is not part of capsule pid {pid}") }
+        } else if computation_ns == 0 || computation_ns > constraint_ns.max(1) || (period_ns != 0 && constraint_ns > period_ns) {
+            SchedResp::Error { msg: "invalid real-time parameters".into() }
+        } else {
+            match fb_core::sched::grant_realtime(pid, tid, period_ns, computation_ns, constraint_ns) {
+                Ok(policy) => {
+                    d.log(&slot.name, &format!("real-time granted to tid {tid}: {policy}"));
+                    SchedResp::Ok { policy }
+                }
+                Err(e) => SchedResp::Error { msg: format!("{e:#}") },
+            }
+        };
+        if proto::send(&mut w, &resp).is_err() {
+            break;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // watchdog
 
@@ -596,12 +719,12 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             eprintln!("frostd: RT dispatcher unavailable: {e}");
         }
     }
-    let bell_arena = bell.clone();
+    let _bell_arena = bell.clone(); // keeps the bell page mapped
     let bell = unsafe { &*(bell.as_ptr() as *const BellPage) };
     let mut lanes: Vec<Lane> = Vec::new();
     // Keep-warm pulse: noop into a scratch word past the bell header.
     let warm = if cfg.keepwarm_us > 0 {
-        let buf = unsafe { gpu.wrap(bell_arena.as_ptr(), bell_arena.len()) }.ok();
+        let buf = gpu.alloc(fb_core::page_size()).ok();
         let q = gpu.new_queue().ok();
         buf.zip(q)
     } else {
@@ -616,6 +739,7 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
     };
     let mut last_activity = fb_core::time::now_ns();
     let idle_spin_ns = cfg.idle_spin_us * 1000;
+    let serial_render = gpu.serialize_render();
 
     while !stop.load(Ordering::Acquire) {
         let mut added = false;
@@ -726,6 +850,9 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             if l.inflight.len() >= depth {
                 continue;
             }
+            if serial_render && !l.inflight.is_empty() && l.deferred.front().is_some_and(|(d, _, _)| d.kernel == abi::kernel::DRAW_TRIANGLES) {
+                continue; // a held frame waits for the lane's GPU work to finish
+            }
             let mut batch = match gpu.batch_on(&l.queue) {
                 Ok(b) => Some(b),
                 Err(_) => continue,
@@ -765,6 +892,17 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
                 // compute work already batched, draw the frame on its own command buffer, and
                 // end this lane's tick.
                 if j.kernel == abi::kernel::DRAW_TRIANGLES {
+                    // On drivers where a queued frame waits for the kernel to retire the
+                    // previous job, hold the frame until this lane's GPU work is done.
+                    if serial_render && (!l.inflight.is_empty() || !jobs.is_empty()) {
+                        l.deferred.push_front((j, emit, items));
+                        if let Some(b) = batch.take() {
+                            if !jobs.is_empty() {
+                                l.inflight.push_back(Pending { cb: b.commit(), jobs: std::mem::take(&mut jobs), t_seen });
+                            }
+                        }
+                        break;
+                    }
                     if let Some(b) = batch.take() {
                         if !jobs.is_empty() {
                             l.inflight.push_back(Pending {
@@ -832,7 +970,8 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
 
         // 3b) keep-warm pulse
         if let Some((wbuf, wq)) = &warm {
-            if !lanes.is_empty() && now - last_warm > cfg.keepwarm_us * 1000
+            let want = !lanes.is_empty() && (cfg.keepwarm_all || lanes.iter().any(|l| l.keep_warm));
+            if want && now - last_warm > cfg.keepwarm_us * 1000
                 && warm_inflight.as_ref().is_none_or(|f| f.is_done()) {
                     if let Ok(mut b) = gpu.batch_on(wq) {
                         let _ = b.encode(wbuf, Window { off: 1024, len: 1024 }, &warm_job);
@@ -848,17 +987,24 @@ fn dispatcher(gpu: Arc<Gpu>, cfg: Config, bell: Arc<Arena>, rx: mpsc::Receiver<L
             continue;
         }
         let busy = lanes.iter().any(|l| !l.inflight.is_empty() || !l.deferred.is_empty());
-        let warming = warm.is_some() && !lanes.is_empty();
-        if busy || warming || fb_core::time::now_ns() - last_activity < idle_spin_ns {
+        if busy || fb_core::time::now_ns() - last_activity < idle_spin_ns {
             std::hint::spin_loop();
             continue;
         }
+        // Keep-warm no longer pins the dispatcher in a spin: park until the next pulse is
+        // due (or a capsule rings the bell).
+        let warming = warm.is_some() && !lanes.is_empty() && (cfg.keepwarm_all || lanes.iter().any(|l| l.keep_warm));
+        let park_ns = if warming {
+            (cfg.keepwarm_us * 1000).saturating_sub(fb_core::time::now_ns().saturating_sub(last_warm)).max(50_000)
+        } else {
+            5_000_000
+        };
         let seen = bell.bell.load(Ordering::Acquire);
         bell.waiters.store(1, Ordering::SeqCst);
         // Re-check after publishing the waiter flag to avoid a lost wakeup.
         let pending = lanes.iter_mut().any(|l| l.submit.available() > 0) || !rx_is_empty(&rx);
         if !pending {
-            fb_core::wait::wait(&bell.bell, seen, 5_000_000);
+            fb_core::wait::wait(&bell.bell, seen, park_ns);
         }
         bell.waiters.store(0, Ordering::SeqCst);
         last_activity = fb_core::time::now_ns();

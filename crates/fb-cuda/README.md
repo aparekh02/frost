@@ -72,9 +72,68 @@ let counts = q.sample(10_000, 42)?;       // ~5000 on |000>, ~5000 on |111>
 ```
 
 Gates: `x y z h s sdg t tdg rx ry rz phase` and controlled `cx cy cz cphase`, plus
-`apply_1q` / `apply_controlled_1q` for an arbitrary 2×2. Readout: `amplitudes`,
-`probabilities`, `expect_z`, `sample`. Each gate is one GPU compute dispatch over
-`2^(n-1)` amplitude pairs; a circuit is flushed as a single serial command buffer.
+`apply_gate` / `apply_1q` / `apply_controlled_1q` for an arbitrary 2×2 and `qft(inverse)`.
+
+### Up to 30 qubits
+
+A 30-qubit statevector is 2³⁰ complex `f32` = **8 GiB**, so it fits a 16 GB machine with
+room to spare (`QuantumState::new` checks `MemAvailable` first and says how much it needs).
+The engine (`src/qsim.rs`) is built for that size:
+
+* **Chunked storage**: 2^(n−k) buffers of 2^k amplitudes (k ≤ 27, 1 GiB) — one Vulkan
+  storage binding cannot address more than 4 GiB.
+* **Gate fusion in f64**: runs of gates on the same target/control are multiplied into
+  one matrix in double precision; identities vanish.
+* **Tiled multi-gate passes**: a pass loads a tile of 2^b amplitudes (the 5 low qubits
+  plus whichever "high" qubits its gates need) into workgroup memory (GPU, b ≤ 11) or a
+  per-thread buffer (CPU, b ≤ 13), applies *every* queued gate that acts inside the tile, and writes it back once.
+  Diagonal gates (Z, S, T, Rz, phase, CZ, CPhase — most of a QFT) fit any pass, as a
+  per-tile phase when their qubit is outside the tile. A 30-qubit QFT round trip
+  (976 gates) is **25 sweeps over memory**, not 976.
+* **Chunk-pair kernels** for gates whose target selects the chunk.
+* **Short GPU submissions** (≤ `FROST_Q_SUBMIT_MB`, default 2048 MB of traffic each, at
+  most four in flight), because the GPU has no compute preemption under Asahi and one long
+  command buffer can trip the watchdog.
+* **Streaming f64 readouts** — `norm`, `prob_one`, `expect_z_f64`, `marginal(&[qubits])`,
+  `sample_sparse`, `amplitude(i)` — that never copy 2^n values out. The dense readouts
+  (`amplitudes`, `probabilities`, `sample`) are limited to n ≤ 26; all readouts normalize
+  by the state norm, so float drift does not bias results.
+
+Engines: `QOptions { engine: Engine::{Auto, Gpu, Cpu}, chunk_bits }` or
+`FROST_Q_ENGINE=gpu|cpu` (steers `Auto` only); `FROST_Q_CHUNK_BITS`; `FROST_CPU_THREADS`.
+`q.stats()` reports gates, fused gates, memory sweeps and flushes; `q.engine_name()` which
+engine ran. On macOS the Metal per-gate kernel serves up to 28 qubits and the CPU engine
+beyond.
+
+Measured off-device (4 x86 cores, CPU engine): 30-qubit GHZ + readouts 16 s; QFT +
+inverse QFT 180 s with P(x) = 0.99999+ and |norm−1| = 4·10⁻⁶. The M4's GPU numbers come
+from the on-device test plan below.
+
+## Neural-network ops (`fb_cuda::nn`)
+
+```rust
+use fb_cuda::nn::{Activation, Nn};
+let nn = Nn::new(&rt)?;                                   // GPU kernels, CPU fallback
+nn.layernorm(x, gamma, Some(beta), t, seq, d, 1e-5)?;
+nn.linear(t, w_qkv, Some(b_qkv), qkv, seq, 3 * d, d, Activation::None)?;
+nn.attention_qkv(qkv, att, seq, heads, d / heads, /*causal*/ true)?;
+nn.linear_acc(att, w_o, None, x, seq, d, d)?;             // x += att · Wo (residual)
+rt.synchronize()?;                                        // one sync per forward pass
+```
+
+* `linear` / `linear_acc`: the register-blocked SGEMM with a **fused epilogue**
+  (`sgemm_ex`: `C = act(αAB + βC + bias)`), so bias, activation and residual add cost no
+  extra pass over the output.
+* `softmax_rows`, `layernorm`, `rmsnorm` (one workgroup per row), `add`, `mul`, `swiglu`,
+  `act`, `bias_act` (ReLU / GELU-tanh / SiLU).
+* `attention` / `attention_qkv` / `attention_rows`: multi-head, optional causal mask with a
+  KV-cache offset (`sq ≤ sk`), Q/K/V read straight from a fused QKV projection; built as
+  per-head GEMMs around a masked softmax.
+* Everything is recorded on the runtime's stream; `NnBackend::Cpu` (or
+  `FROST_NN_BACKEND=cpu`) runs the same ops on the CPU over the same unified memory.
+
+`cargo run -p fb-cuda --release --example nn_bench -- 1024 16 512 4` times fused linear
+layers and a 4-layer GPT-style block (d_model 1024, 16 heads) on both backends.
 
 ## C ABI / drop-in library
 
@@ -153,6 +212,25 @@ transposed in memory**. Supported subset: `CUBLAS_OP_N`/`OP_N` with packed leadi
 to release), so buffer-churning workloads skip repeated Metal allocations — and because the
 memory is unified, host↔device transfers stay zero-copy `memcpy`s.
 
+## Linux (Vulkan) backend
+
+On Linux the same API is served by `src/vulkan.rs`: CUDA-C is translated to GLSL compute
+and compiled to SPIR-V in-process; buffers are host-visible device memory, so `CUdeviceptr`
+stays a host address. Differences from the Metal backend:
+
+* **Stream recording**: launches are recorded and flushed as one command buffer at the next
+  synchronization point (device memcpy, synchronize, CPU GEMM, or 256 launches); async
+  launch ~2.4 µs, launch+sync ~60 µs on an M4 under Gravity. `FROST_CUDA_STREAM=0` disables.
+* **SGEMM**: a generated register-blocked GPU kernel (~510 GFLOP/s at 4096³) and a NEON CPU
+  engine (`src/neon.rs`, 577 GFLOP/s on 10 cores, persistent thread pool). `Auto` uses NEON
+  for m ≤ 8 (decode/GEMV) and for products up to `FROST_GEMM_CPU_MAX_FLOP` (3·10⁸), the GPU
+  above. There is no Accelerate on Linux.
+* **`__shared__` multi-dimensional arrays** are emitted with reversed dimensions to match
+  naga's layout, and every `__syncthreads()` is a true workgroup barrier (fb-gpu rewrites
+  naga's subgroup-scoped barriers).
+
+See ARCHITECTURE.md § "`fb-cuda` on Linux" and § "GEMM engines".
+
 ## Relation to issue #9 (NVIDIA CUDA support)
 
 Issue #9 scopes two backends. This crate delivers **Option A — local CUDA→Metal**:
@@ -173,8 +251,14 @@ dependency-free runtime; full PTX/SASS and cuBLAS/cuDNN parity remain non-goals 
 ## Tests
 
 ```
-cargo test -p fb-cuda          # classical, quantum, abi, sample, gemm (+cuBLAS) — all on the GPU
+cargo test -p fb-cuda          # classical, quantum, nn, abi, sample, gemm (+cuBLAS)
 cargo run -p fb-cuda --release --example gemm_bench
 cargo run -p fb-cuda --release --example saxpy
-cargo run -p fb-cuda --release --example quantum_ghz
+cargo run -p fb-cuda --release --example quantum_ghz -- 26
+cargo run -p fb-cuda --release --example nn_bench
 ```
+
+The GPU kernels of `qsim` and `nn` are also unit-tested without a GPU: each GLSL `main()`
+is transliterated into Rust (256 threads, barrier phases, 2-D grid fold) and run over the
+exact buffers the runtime would submit, against f64 / CPU references. See
+`ON_DEVICE_TESTS.md` for the checklist to run on the Mac mini.

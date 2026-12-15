@@ -3,11 +3,21 @@
 use fb_client::Frost;
 use fb_core::time::{now_ns, Summary};
 
+// Custom kernels are written in the platform's shading language: MSL (Metal) on macOS,
+// GLSL 450 (Vulkan) on Linux. Same binding convention: args at 0.., params after/in push.
+#[cfg(target_os = "macos")]
 const RELU: &str = r#"
 #include <metal_stdlib>
 kernel void relu(device float* x [[buffer(0)]], constant uint* p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     if (i < p[0]) x[i] = metal::max(x[i], 0.0f);
 }"#;
+#[cfg(not(target_os = "macos"))]
+const RELU: &str = r#"
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform P { uint n; } p;
+void relu() { uint i = gl_GlobalInvocationID.x; if (i < p.n) { x[i] = max(x[i], 0.0); } }"#;
 
 fn main() -> anyhow::Result<()> {
     let d: usize = workloads::arg("--dim", 1024);

@@ -22,10 +22,14 @@
 //! max_inflight = 4               # cap command buffers in flight (instantaneous occupancy)
 //! trust_domain = "tenant-a"      # isolation unit: own broker process = own GPU address space
 //! custom_kernels = false         # allow runtime MSL registration (trust boundary!)
+//! keep_warm = false              # latency-critical: broker pulses the GPU so clocks stay up
 //!
 //! [sandbox]
 //! enabled = true
 //! network = false
+//! tcp_connect = [443, 8545]      # with network = true: only these remote TCP ports (Landlock)
+//! tcp_bind    = [9000]           # with network = true: only these local TCP ports may listen
+//! raw_sockets = ["ip4-tcp", "packet"]  # Linux, network = true: broker-opened raw sockets
 //! read  = []                     # extra read-only paths
 //! write = []                     # extra read-write paths (capsule root is always rw)
 //! ```
@@ -123,6 +127,11 @@ pub struct Gpu {
     pub trust_domain: Option<String>,
     #[serde(default)]
     pub custom_kernels: bool,
+    /// Latency-critical capsule with sparse GPU jobs: while it is attached the broker
+    /// submits a tiny GPU pulse every millisecond so the GPU stays clocked up. On the M4 a
+    /// job arriving at an idle GPU took ~580 µs instead of ~200 µs. Costs a little power.
+    #[serde(default)]
+    pub keep_warm: bool,
 }
 impl Default for Gpu {
     fn default() -> Self {
@@ -134,6 +143,7 @@ impl Default for Gpu {
             max_inflight: d_inflight(),
             trust_domain: None,
             custom_kernels: false,
+            keep_warm: false,
         }
     }
 }
@@ -155,6 +165,22 @@ pub struct Sandbox {
     pub enabled: bool,
     #[serde(default)]
     pub network: bool,
+    /// With `network = true`: the only remote TCP ports `connect()` may reach. Unset =
+    /// any port. Enforced by Landlock (Linux ABI ≥ 4) / Seatbelt (macOS). UDP is not
+    /// port-filtered on Linux (Landlock covers TCP only).
+    #[serde(default)]
+    pub tcp_connect: Option<Vec<u16>>,
+    /// With `network = true`: the only local TCP ports the capsule may `bind()` (listen
+    /// on). Unset = any. `0` permits an ephemeral port.
+    #[serde(default)]
+    pub tcp_bind: Option<Vec<u16>>,
+    /// Linux, with `network = true`: raw sockets the broker opens (it needs CAP_NET_RAW)
+    /// and hands to the capsule, which can never create one itself (raw sockets need
+    /// CAP_NET_RAW in the host network namespace). For scanners, custom packet crafting
+    /// and capture. Kinds: `ip4-tcp ip4-udp ip4-icmp ip4-raw ip6-tcp ip6-udp ip6-icmp
+    /// packet`; fds arrive in `FROST_RAW_FDS` (see `proto::raw_socket_fd`).
+    #[serde(default)]
+    pub raw_sockets: Vec<String>,
     #[serde(default)]
     pub read: Vec<String>,
     #[serde(default)]
@@ -169,7 +195,7 @@ pub struct Sandbox {
 }
 impl Default for Sandbox {
     fn default() -> Self {
-        Sandbox { enabled: true, network: false, read: vec![], write: vec![], gpu_direct: false }
+        Sandbox { enabled: true, network: false, tcp_connect: None, tcp_bind: None, raw_sockets: vec![], read: vec![], write: vec![], gpu_direct: false }
     }
 }
 

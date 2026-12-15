@@ -1,0 +1,14 @@
+[package]
+name = "vk-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone (not a frost workspace member): a minimal Vulkan compute submit used to
+# bisect the asahi_m4 GPU hang. See README.md.
+[workspace]
+
+[dependencies]
+ash = { version = "=0.38.0", features = ["loaded"] }
+naga = { version = "=31.0.1", features = ["glsl-in", "spv-out"] }
+libc = "0.2"

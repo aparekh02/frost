@@ -1,0 +1,121 @@
+#version 450
+// Tiled statevector pass for fb-cuda on Vulkan. One workgroup owns one tile of 2^b
+// amplitudes of one chunk: it loads the tile into workgroup memory once, applies every
+// gate of the pass, and stores it once. A line-for-line mirror of
+// `qsim::apply_pass_tile` (+ `tile_base` / `high_offsets`), which is the tested reference.
+//
+// Every branch below depends only on the pass, the gate and the tile (never on the
+// thread), so all barriers are in uniform control flow. No dynamically indexed local
+// arrays (those go through scratch memory, which misbehaved on the M4 driver).
+layout(local_size_x = 256) in;
+
+struct TG { uint ttype; uint tpos; uint ctype; uint cbit; float m[8]; };
+
+layout(std430, set = 0, binding = 0) buffer S { vec2 s[]; };              // one chunk
+layout(std430, set = 0, binding = 1) readonly buffer H { uint hdr[]; };   // pass headers
+layout(std430, set = 0, binding = 2) readonly buffer G { TG gates[]; };   // placed gates
+// hdr[h..]: k, b, low, nhigh, high[0..nhigh]
+layout(push_constant) uniform P { uint first; uint count; uint h; uint chunk; } pc;
+
+shared vec2 T[2048];
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+uint insert0(uint x, uint p) { return ((x >> p) << (p + 1u)) | (x & ((1u << p) - 1u)); }
+bool is_one(vec2 v) { return v.x == 1.0 && v.y == 0.0; }
+
+uint chunk_index(uint j, uint base, uint low, uint nh) {
+    uint idx = base | (j & ((1u << low) - 1u));
+    uint jh = j >> low;
+    for (uint i = 0u; i < nh; i++) {
+        if (((jh >> i) & 1u) != 0u) { idx |= 1u << hdr[pc.h + 4u + i]; }
+    }
+    return idx;
+}
+
+void main() {
+    uint k = hdr[pc.h];
+    uint b = hdr[pc.h + 1u];
+    uint low = hdr[pc.h + 2u];
+    uint nh = hdr[pc.h + 3u];
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= (1u << (k - b))) { return; }   // whole workgroup: grid folded to 2-D
+
+    uint base = tile << low;
+    for (uint i = 0u; i < nh; i++) { base = insert0(base, hdr[pc.h + 4u + i]); }
+    uint gbase = (pc.chunk << k) | base;
+    uint size = 1u << b;
+    uint half_ = size >> 1u;
+    uint tid = gl_LocalInvocationID.x;
+
+    for (uint j = tid; j < size; j += 256u) { T[j] = s[chunk_index(j, base, low, nh)]; }
+    barrier();
+
+    vec2 scale = vec2(1.0, 0.0);
+    for (uint gi = 0u; gi < pc.count; gi++) {
+        uint g = pc.first + gi;
+        uint ttype = gates[g].ttype;
+        uint tpos = gates[g].tpos;
+        uint ctype = gates[g].ctype;
+        uint cbit = gates[g].cbit;
+        if (ctype == 2u && ((gbase >> cbit) & 1u) == 0u) { continue; }
+        vec2 m00 = vec2(gates[g].m[0], gates[g].m[1]);
+        vec2 m01 = vec2(gates[g].m[2], gates[g].m[3]);
+        vec2 m10 = vec2(gates[g].m[4], gates[g].m[5]);
+        vec2 m11 = vec2(gates[g].m[6], gates[g].m[7]);
+
+        if (ttype == 1u) {
+            vec2 ph = ((gbase >> tpos) & 1u) != 0u ? m11 : m00;
+            if (is_one(ph)) { continue; }
+            if (ctype != 1u) { scale = cmul(ph, scale); continue; }
+            if (!is_one(scale)) {
+                for (uint j = tid; j < size; j += 256u) { T[j] = cmul(scale, T[j]); }
+                scale = vec2(1.0, 0.0);
+                barrier();
+            }
+            uint cm = 1u << cbit;
+            for (uint r = tid; r < half_; r += 256u) {
+                uint j = insert0(r, cbit) | cm;
+                T[j] = cmul(ph, T[j]);
+            }
+            barrier();
+            continue;
+        }
+
+        if (!is_one(scale)) {
+            for (uint j = tid; j < size; j += 256u) { T[j] = cmul(scale, T[j]); }
+            scale = vec2(1.0, 0.0);
+            barrier();
+        }
+        uint count = half_;
+        uint lo = tpos;
+        uint hi = 0u;
+        uint cmask = 0u;
+        if (ctype == 1u) {
+            count = half_ >> 1u;
+            lo = min(tpos, cbit);
+            hi = max(tpos, cbit);
+            cmask = 1u << cbit;
+        }
+        bool skip00 = is_one(m00);
+        uint tb = 1u << tpos;
+        for (uint r = tid; r < count; r += 256u) {
+            uint j0 = (ctype == 1u) ? (insert0(insert0(r, lo), hi) | cmask) : insert0(r, lo);
+            uint j1 = j0 | tb;
+            if (ttype == 2u) {
+                if (!skip00) { T[j0] = cmul(m00, T[j0]); }
+                T[j1] = cmul(m11, T[j1]);
+            } else {
+                vec2 a0 = T[j0];
+                vec2 a1 = T[j1];
+                T[j0] = cmul(m00, a0) + cmul(m01, a1);
+                T[j1] = cmul(m10, a0) + cmul(m11, a1);
+            }
+        }
+        barrier();
+    }
+    if (!is_one(scale)) {
+        for (uint j = tid; j < size; j += 256u) { T[j] = cmul(scale, T[j]); }
+    }
+    barrier();
+    for (uint j = tid; j < size; j += 256u) { s[chunk_index(j, base, low, nh)] = T[j]; }
+}

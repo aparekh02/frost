@@ -1,19 +1,15 @@
 //! Periodic-deadline jitter under CPU contention, timeshare vs real-time policy.
 //! This is the CPU-side primitive for latency-critical Rust (e.g. order/crypto loops).
-use fb_core::time::{ns_to_ticks, ticks, ticks_to_ns, Summary};
+use fb_core::time::{ns_to_ticks, sleep_until_ticks, ticks, ticks_to_ns, Summary};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-extern "C" {
-    fn mach_wait_until(deadline: u64) -> i32;
-}
 
 fn measure(period_ns: u64, iters: usize) -> Vec<u64> {
     let mut late = Vec::with_capacity(iters);
     let p = ns_to_ticks(period_ns);
     let mut deadline = ticks() + p;
     for _ in 0..iters {
-        unsafe { mach_wait_until(deadline) };
+        sleep_until_ticks(deadline); // mach_wait_until / clock_nanosleep(TIMER_ABSTIME)
         let now = ticks();
         late.push(ticks_to_ns(now.saturating_sub(deadline)));
         // ~20us of "work" (e.g. sign/verify, book update)

@@ -19,6 +19,18 @@ fn gen(len: usize, seed: usize) -> Vec<f32> {
     (0..len).map(|i| (((i + seed) % 13) as f32) * 0.1 - 0.6).collect()
 }
 
+fn rnd(len: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        })
+        .collect()
+}
+
 fn check(m: usize, n: usize, k: usize) {
     let rt = CudaRuntime::new().unwrap();
     let a = gen(m * k, 1);
@@ -62,6 +74,28 @@ fn gemm_unaligned() {
 fn gemm_rectangular() {
     check(128, 96, 64);
     check(96, 128, 72);
+    check(200, 136, 600);
+}
+
+#[test]
+fn stream_orders_launches_and_host_copies() {
+    // Launches are recorded and submitted together; a host read without an explicit
+    // synchronize must still see every prior launch (cudaMemcpy is stream-ordered).
+    use fb_cuda::Arg;
+    let rt = CudaRuntime::new().unwrap();
+    let m = rt
+        .load_cuda_source("extern \"C\" __global__ void inc(float* x, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = x[i] + 1.0f; }")
+        .unwrap();
+    let f = m.function("inc").unwrap();
+    let n = 4096usize;
+    let d = rt.malloc(n * 4).unwrap();
+    rt.copy_to_device(d, &vec![0f32; n]).unwrap();
+    for _ in 0..1000 {
+        rt.launch(&f, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], &[Arg::Ptr(d), Arg::scalar(n as i32)]).unwrap();
+    }
+    let mut out = vec![0f32; n];
+    rt.copy_from_device(&mut out, d).unwrap();
+    assert!(out.iter().all(|&v| v == 1000.0), "first {}", out[0]);
 }
 
 #[test]
@@ -91,9 +125,12 @@ fn gemm_alpha_beta() {
 fn gemm_backends_match_reference() {
     use fb_cuda::gemm::GemmBackend;
     let rt = CudaRuntime::new().unwrap();
-    for &(m, n, k) in &[(64usize, 64, 64), (50, 37, 29)] {
-        let a = gen(m * k, 1);
-        let b = gen(k * n, 7);
+    // Large K matters: a workgroup-barrier race only shows after many K tiles (the old
+    // 16x16 kernel passed K <= 64 while being wrong at K = 512). Pseudo-random data so a
+    // wrong tile cannot coincidentally produce the right sum.
+    for &(m, n, k) in &[(64usize, 64, 64), (50, 37, 29), (130, 200, 520), (1, 1000, 777), (9, 64, 300), (256, 256, 1024)] {
+        let a = rnd(m * k, 11);
+        let b = rnd(k * n, 13);
         let mut exp = vec![0f32; m * n];
         cpu_gemm(m, n, k, 1.0, &a, &b, 0.0, &mut exp);
         for backend in [GemmBackend::Gpu, GemmBackend::Cpu] {
@@ -124,6 +161,7 @@ fn gemm_backends_match_reference() {
 }
 
 #[test]
+#[cfg(target_os = "macos")] // simdgroup matrices are an Apple-GPU Metal feature
 fn simd_gemm_available_on_this_device() {
     // Informational on failure, not fatal elsewhere; on Apple Silicon it should be true.
     let rt = CudaRuntime::new().unwrap();

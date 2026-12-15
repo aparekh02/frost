@@ -1,9 +1,10 @@
 # Frost Bridge compute node — provisioning a Mac mini as a Linux CUDA/Rust worker
 
-> **If your goal is to run this repo's `fb-cuda` (CUDA + quantum on Metal), use
-> [`../macos/`](../macos/README.md) instead.** `fb-cuda` is Metal-only and does not run on
-> Linux. This Linux toolkit is for the *other* case: a headless Rust node whose "GPU" is real
-> NVIDIA (Intel Mac mini + eGPU) or the Mac GPU via OpenCL — never `fb-cuda`.
+> **If your goal is to run this repo's `frostd` + `fb-cuda` (CUDA + quantum, sandboxed
+> capsules) on Linux, use [`../linux/`](../linux/README.md)** — they now run natively on
+> Linux via Vulkan (Asahi on Apple Silicon), Landlock, seccomp and namespaces. On macOS use
+> [`../macos/`](../macos/README.md). This toolkit is for the *other* case: a headless node
+> whose "GPU" is real NVIDIA (Intel Mac mini + eGPU) or the Mac GPU via OpenCL.
 
 
 This directory turns a Mac mini into a lean, headless Linux machine focused on one job:
@@ -18,13 +19,9 @@ nothing runs on your MacBook.
 
 ## Read this first — the hard constraints
 
-- **This repo's `fb-cuda` (the CUDA-compat + quantum layer) is macOS/Metal-only.** It links
-  Apple's Metal; it does **not** build or run on Linux. So a Linux Mac mini **cannot** run
-  `fb-cuda`, `frostd`, or the quantum kernels from this repo. To run *those*, the box would
-  need macOS.
-- **Real NVIDIA CUDA needs an NVIDIA GPU.** A Mac mini has none. Only an **Intel** Mac mini
-  with an **NVIDIA Thunderbolt eGPU** can do real CUDA on Linux. Apple Silicon cannot use
-  eGPUs at all.
+- **This repo's `fb-cuda` / `frostd`** run on Linux too (Vulkan backend, see
+  [`../linux/`](../linux/README.md)); the launcher below remains for running third-party
+  CUDA (NVIDIA eGPU) or OpenCL code outside of Frost capsules.
 - **The Mac's own GPU** is still usable on Linux — through **OpenCL** (Mesa `rusticl` on
   Apple Silicon/Asahi, or the Intel/AMD ICD on Intel), *not* CUDA or Metal.
 

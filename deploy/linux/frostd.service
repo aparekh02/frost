@@ -1,0 +1,26 @@
+# systemd *user* unit for frostd on Linux (Asahi / Fedora / any distro).
+#   install:  deploy/linux/install.sh        (copies binaries to ~/.local/bin, enables this)
+#   status:   systemctl --user status frostd
+#   control:  frostd ctl ps | launch <capsule.toml> | kill <name> | shutdown
+#
+# A user service on purpose: capsules are sandboxed with unprivileged mechanisms only
+# (user namespaces, Landlock, seccomp), real-time comes from rtkit, and GPU access needs
+# nothing beyond the render node every desktop user already has.
+[Unit]
+Description=Frost Bridge capsule supervisor and GPU broker
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/frostd serve
+Restart=on-failure
+RestartSec=2
+# The control socket lives in $XDG_RUNTIME_DIR/frost/frostd.sock.
+# Uncomment to pin a device or force the software rasterizer:
+#Environment=FROST_VK_DEVICE=cpu
+#Environment=FROST_VK_TIMESTAMPS=0
+LimitMEMLOCK=infinity
+LimitRTTIME=200000
+
+[Install]
+WantedBy=default.target

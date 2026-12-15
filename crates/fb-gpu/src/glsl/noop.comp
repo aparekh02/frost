@@ -1,0 +1,9 @@
+#version 450
+// id 4: noop — out[0] = p0 + 1
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer O { uint o[]; };
+layout(push_constant) uniform P { uint v; } p;
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (gid == 0u) { o[0] = p.v + 1u; }
+}

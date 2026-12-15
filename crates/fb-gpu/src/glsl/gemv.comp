@@ -1,0 +1,25 @@
+#version 450
+// id 2: gemv — y = A x. One 32-lane workgroup per row (launch grid = rows*32 threads),
+// reduced through shared memory.
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) readonly buffer M { float A[]; };
+layout(std430, set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(std430, set = 0, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint cols; } p;
+shared float red[32];
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint base = row * p.cols;
+        for (uint i = lane; i < p.cols; i += 32u) { acc += A[base + i] * x[i]; }
+    }
+    red[lane] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s = s >> 1u) {
+        if (lane < s) { red[lane] = red[lane] + red[lane + s]; }
+        barrier();
+    }
+    if (lane == 0u && row < p.rows) { y[row] = red[0]; }
+}
