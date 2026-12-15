@@ -8,7 +8,10 @@
 #   sudo frost-llm key add NAME      new API key for a device (printed once)
 #   sudo frost-llm key list|revoke NAME
 #   sudo frost-llm gpu on|off        Vulkan GPU backend (experimental) / CPU only
-#   sudo frost-llm stop|start        free / re-take the reserved memory
+#   sudo frost-llm pause             stop the model, give its memory back, remember what was
+#                                    loaded; stays paused across reboots (frost-mode quantum)
+#   sudo frost-llm resume [--force]  bring back what was paused: same model, context, threads,
+#                                    loaded and warm (frost-mode ai). stop/start are aliases.
 #   frost-llm logs                   follow the service logs
 #   sudo frost-llm uninstall [--purge]
 set -eu
@@ -21,6 +24,9 @@ OPT=/opt/frost-llm
 UNITS=/etc/systemd/system
 OLLAMA="$OPT/bin/ollama"
 API=http://127.0.0.1:11434
+MODE_DIR=/var/lib/frost-mode      # state shared with frost-mode and the gateway
+STATE=$MODE_DIR/state
+PAUSED=$MODE_DIR/llm.paused       # ConditionPathExists=! in the units: nothing starts the model
 
 die() { echo "frost-llm: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" = 0 ] || die "run with sudo: sudo frost-llm $*"; }
@@ -61,6 +67,35 @@ to_bytes() { # 4G / 512M / 4096 -> bytes
     echo "$1" | awk '{v=$1; u=toupper(substr(v,length(v))); n=v+0;
         if(u=="K")n*=1024; else if(u=="M")n*=1048576; else if(u=="G")n*=1073741824; else if(u=="T")n*=1099511627776;
         printf "%.0f\n", n}'
+}
+
+state() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n1; }
+now() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+by() { # who asked: sudo's user, or what frost-mode's switch units say, else root
+    if [ -n "${SUDO_USER:-}" ]; then echo "$SUDO_USER"; else echo "${FROST_MODE_BY:-root}"; fi
+}
+mem_avail() { awk '/^MemAvailable:/{print $2*1024}' /proc/meminfo; }
+loaded_models() { # names of the models in memory now, space-separated (empty if none / not running)
+    curl -fsS --max-time 3 "$API/api/ps" 2>/dev/null |
+        python3 -I -c 'import json,sys; print(" ".join(m["name"] for m in json.load(sys.stdin).get("models", [])))' 2>/dev/null || true
+}
+write_state() { # write_state MODE MODELS NOTE: atomic, world-readable (the gateway reads it)
+    mkdir -p "$MODE_DIR"
+    chmod 755 "$MODE_DIR"
+    t=$(mktemp "$MODE_DIR/.state.XXXXXX")
+    {
+        echo "# frost-mode state, written by frost-llm; see: frost-mode status"
+        echo "MODE=$1"
+        echo "SINCE=$(now)"
+        echo "BY=$(by)"
+        echo "MODELS=$2"
+        [ -f "$RUNTIME" ] && sed -n 's/^FROST_LLM_\(CTX\|THREADS\)=/\1=/p' "$RUNTIME"
+        echo "NOTE=$3"
+    } >"$t"
+    chmod 644 "$t"
+    mv -f "$t" "$STATE"
+    echo "$(now) $1 by $(by): $3" >>"$MODE_DIR/history"
+    chmod 644 "$MODE_DIR/history"
 }
 
 human() { awk -v b="$1" 'BEGIN{ if(b=="" || b=="[not set]" || b=="infinity"){print b; exit} printf "%.2f GiB\n", b/1073741824 }'; }
@@ -138,6 +173,7 @@ EOF
     systemctl daemon-reload
     systemctl enable frost-llm.service frost-llm-gateway.service >/dev/null 2>&1
     systemctl restart frost-llm.service frost-llm-gateway.service
+    [ -e "$PAUSED" ] && echo "note: the model is paused (frost-mode quantum); these settings apply on frost-mode ai"
     echo "applied: model $model, memory reserved $mmin / max $mmax, ctx $ctx, cores ${cpus:-any} (threads ${threads:-auto}), $gpu"
 }
 
@@ -167,6 +203,7 @@ tune() {
 
 cmd_pull() {
     need_root pull
+    [ -e "$PAUSED" ] && die "the model is paused (frost-mode quantum); run frost-mode ai first"
     model=${1:-$(conf FROST_LLM_MODEL qwen3.5:2b)}
     drop=/run/systemd/system/frost-llm.service.d
     mkdir -p "$drop"
@@ -235,6 +272,12 @@ cmd_key() {
 }
 
 cmd_status() {
+    if [ -e "$PAUSED" ]; then
+        echo "mode:   PAUSED since $(state SINCE) by $(state BY) (memory lent out; frost-mode ai brings back: $(state MODELS))"
+    else
+        since=$(state SINCE)
+        echo "mode:   ai${since:+ (since $since)}"
+    fi
     for u in frost-llm frost-llm-gateway; do
         printf '%-20s %s\n' "$u" "$(systemctl is-active $u 2>/dev/null || true)"
     done
@@ -246,13 +289,15 @@ cmd_status() {
     echo "loaded:"
     curl -fsS "$API/api/ps" 2>/dev/null | python3 -c 'import json,sys
 for m in json.load(sys.stdin).get("models", []):
-    print("  %s  %.2f GiB  ctx %s" % (m["name"], m.get("size", 0) / 2**30, m.get("context_length", "?")))' || echo "  (model server not answering)"
+    print("  %s  %.2f GiB  ctx %s" % (m["name"], m.get("size", 0) / 2**30, m.get("context_length", "?")))' 2>/dev/null ||
+        { [ -e "$PAUSED" ] && echo "  (nothing: paused)" || echo "  (model server not answering)"; }
     if [ -r "$KEYS" ]; then echo "keys:   $(cmd_key list | tr '\n' ' ')"; fi
     port=$(conf FROST_LLM_TAILNET_PORT 11434)
     echo "remote: http://$(hostname -s):$port  (tailscale serve -> 127.0.0.1:11435)"
 }
 
 cmd_ask() {
+    [ -e "$PAUSED" ] && die "the model is paused (its memory is lent out); bring it back with: frost-mode ai"
     model=$(conf FROST_LLM_MODEL qwen3.5:2b)
     [ -f "$RUNTIME" ] && . "$RUNTIME"
     python3 -I - "$model" "$*" "${FROST_LLM_CTX:-0}" "${FROST_LLM_THREADS:-0}" <<'EOF'
@@ -277,14 +322,78 @@ if first:
 EOF
 }
 
+# Pause: remember what is loaded, stop the model, and leave a flag the units check
+# (ConditionPathExists=!), so nothing (a reboot, the gateway, a restart) brings it back until
+# resume. The gateway keeps running and tells API clients the model is paused.
+cmd_pause() {
+    need_root pause
+    if [ -e "$PAUSED" ] && ! systemctl is-active -q frost-llm.service; then
+        echo "already paused since $(state SINCE); $(human "$(mem_avail)") available"
+        return 0
+    fi
+    models=$(loaded_models)
+    [ -n "$models" ] || models=$(state MODELS)
+    [ -n "$models" ] || models=$(conf FROST_LLM_MODEL qwen3.5:2b)
+    used=$(systemctl show -p MemoryCurrent --value frost-llm.service 2>/dev/null || true)
+    case "$used" in '' | *[!0-9]*) used=0 ;; esac
+    mkdir -p "$MODE_DIR"
+    touch "$PAUSED"
+    systemctl stop frost-llm-warm.service frost-llm.service
+    write_state quantum "$models" "paused; freed $(human "$used")"
+    echo "paused: freed $(human "$used"); $(human "$(mem_avail)") now available"
+    echo "saved: $models (ctx $(state CTX), threads $(state THREADS)); frost-mode ai brings it back"
+}
+
+# Resume: put back exactly what was paused, loaded and warm, before returning.
+cmd_resume() {
+    need_root resume
+    force=""
+    [ "${1:-}" = --force ] && force=1
+    models=$(state MODELS)
+    [ -n "$models" ] || models=$(conf FROST_LLM_MODEL qwen3.5:2b)
+    if [ ! -e "$PAUSED" ] && systemctl is-active -q frost-llm.service && [ -n "$(loaded_models)" ]; then
+        echo "already running: $(loaded_models)"
+        return 0
+    fi
+    need=$(to_bytes "$(conf FROST_LLM_MEM_MIN 4G)")
+    avail=$(mem_avail)
+    if [ -z "$force" ] && [ "$avail" -lt "$need" ]; then
+        die "only $(human "$avail") free and the model reserves $(human "$need"): something (a quantum run?) still holds memory. Finish it, or force it: frost-mode ai --force"
+    fi
+    [ -f "$RUNTIME" ] && . "$RUNTIME"
+    t0=$(date +%s)
+    rm -f "$PAUSED"
+    systemctl start frost-llm.service frost-llm-gateway.service
+    wait_api
+    for m in $models; do # MAX_LOADED_MODELS=1: in practice one model
+        if ! out=$(python3 -I "$OPT/gateway.py" warm --model "$m" --ctx "${FROST_LLM_CTX:-0}" \
+            --threads "${FROST_LLM_THREADS:-0}" --wait 180 2>&1); then
+            echo "warning: could not load $m: $out (see: journalctl -u frost-llm -n 50)" >&2
+        fi
+    done
+    loaded=$(loaded_models)
+    used=$(systemctl show -p MemoryCurrent --value frost-llm.service 2>/dev/null || echo 0)
+    write_state ai "${loaded:-$models}" "resumed in $(($(date +%s) - t0)) s"
+    echo "resumed in $(($(date +%s) - t0)) s: ${loaded:-nothing loaded} using $(human "$used") (reserved $(conf FROST_LLM_MEM_MIN 4G))"
+}
+
 cmd_uninstall() {
     need_root uninstall
     systemctl disable --now frost-llm-gateway.service frost-llm.service 2>/dev/null || true
     rm -rf "$UNITS/frost-llm.service" "$UNITS/frost-llm-gateway.service" "$UNITS/frost-llm-warm.service" \
-        "$UNITS/frostllm.slice" "$UNITS/frost-llm.service.d" "$UNITS/frostllm.slice.d" /usr/local/bin/frost-llm "$OPT"
-    [ "$(readlink /usr/sbin/frost-llm 2>/dev/null)" = "$OPT/frost-llm" ] && rm -f /usr/sbin/frost-llm
+        "$UNITS/frost-mode-quantum.service" "$UNITS/frost-mode-ai.service" \
+        "$UNITS/frostllm.slice" "$UNITS/frost-llm.service.d" "$UNITS/frostllm.slice.d" \
+        /etc/polkit-1/rules.d/50-frost-mode.rules /usr/share/bash-completion/completions/frost-mode \
+        /usr/share/applications/frost-mode-quantum.desktop /usr/share/applications/frost-mode-ai.desktop \
+        /usr/share/applications/frost-mode-status.desktop
+    for c in frost-llm frost-mode; do
+        for d in /usr/local/bin /usr/sbin; do
+            if [ "$(readlink "$d/$c" 2>/dev/null)" = "$OPT/$c" ]; then rm -f "$d/$c"; fi
+        done
+    done
+    rm -rf "$OPT"
     if [ "${1:-}" = --purge ]; then
-        rm -rf "$ETC" /var/lib/private/frost-llm /var/lib/frost-llm
+        rm -rf "$ETC" /var/lib/private/frost-llm /var/lib/frost-llm "$MODE_DIR"
         echo "removed, including models and keys"
     else
         echo "removed; kept models (/var/lib/private/frost-llm) and $ETC (use --purge to delete)"
@@ -304,10 +413,10 @@ gpu)
     case "${2:-}" in on) set_conf FROST_LLM_GPU vulkan ;; off) set_conf FROST_LLM_GPU cpu ;; *) die "usage: frost-llm gpu on|off" ;; esac
     cmd_apply
     ;;
-stop) need_root stop; systemctl stop frost-llm-gateway.service frost-llm.service; echo "stopped; reserved memory released" ;;
-start) need_root start; systemctl start frost-llm.service frost-llm-gateway.service; echo "started" ;;
+pause | stop) cmd_pause ;;
+resume | start) shift; cmd_resume "$@" ;;
 logs) exec journalctl -u frost-llm -u frost-llm-gateway -u frost-llm-warm -f ;;
 uninstall) shift; cmd_uninstall "$@" ;;
--h | --help | help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) die "unknown command: $1 (frost-llm help)" ;;
 esac

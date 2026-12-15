@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Frost: Quantum mode
+GenericName=Free the AI model's memory for quantum runs
+Comment=Pause the local AI model and give its memory to CUDA-Q / quantum simulations
+Exec=frost-mode quantum --notify
+Icon=applications-science
+Terminal=false
+Categories=System;Utility;
+Keywords=frost;quantum;cuda;qubits;memory;llm;

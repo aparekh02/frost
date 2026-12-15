@@ -4,8 +4,15 @@
 #      /opt/frost-llm (not Ollama's install script: it would add its own, unsandboxed service)
 #   2. the sandboxed services, the memory reservation and the gateway
 #   3. the model (network opened only while it downloads) and a first API key
+#
+#   root.sh USER                 everything
+#   root.sh --tools-only USER    just the commands, services and menu entries (an update:
+#                                no download, no new key; keeps the model and its state)
 set -eu
-user="${1:?usage: root.sh <desktop-user>}"
+tools_only=""
+if [ "${1:-}" = --tools-only ]; then tools_only=1; shift; fi
+user="${1:?usage: root.sh [--tools-only] <desktop-user>}"
+echo "$user" | grep -Eq '^[a-z_][a-z0-9_.-]{0,31}$' || { echo "bad user name: $user" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 OPT=/opt/frost-llm
 ETC=/etc/frost-llm
@@ -18,6 +25,7 @@ x86_64) arch=amd64 ;;
 *) echo "unsupported CPU: $(uname -m)" >&2; exit 1 ;;
 esac
 
+install_ollama() {
 echo "== packages"
 command -v zstd >/dev/null && command -v curl >/dev/null && command -v python3 >/dev/null ||
     dnf install -y zstd curl python3
@@ -62,25 +70,51 @@ else
     trap - EXIT
     echo "installed Ollama $ver ($(du -sh "$OPT" | cut -f1)); backends: $(ls "$OPT/lib/ollama" 2>/dev/null | tr '\n' ' ')"
 fi
+}
+if [ -z "$tools_only" ]; then install_ollama; fi
+[ -x "$OPT/bin/ollama" ] || { echo "Ollama is not installed yet: run setup.sh without --update first" >&2; exit 1; }
 chown -R root:root "$OPT"
 chmod -R go-w "$OPT"
 
 echo "== services"
 install -m 755 "$here/gateway.py" "$OPT/gateway.py"
 install -m 755 "$here/frost-llm" "$OPT/frost-llm"
-ln -sf "$OPT/frost-llm" /usr/local/bin/frost-llm
-# sudo's secure_path may not include /usr/local/bin; make `sudo frost-llm` work either way.
-if ! grep -rhs '^[^#]*secure_path' /etc/sudoers /etc/sudoers.d | grep -q /usr/local/bin; then
-    ln -sf "$OPT/frost-llm" /usr/sbin/frost-llm
-fi
-for u in frostllm.slice frost-llm.service frost-llm-gateway.service frost-llm-warm.service; do
+install -m 755 "$here/frost-mode" "$OPT/frost-mode"
+for c in frost-llm frost-mode; do
+    ln -sf "$OPT/$c" "/usr/local/bin/$c"
+    # sudo's secure_path may not include /usr/local/bin; make `sudo frost-llm` work either way.
+    if ! grep -rhs '^[^#]*secure_path' /etc/sudoers /etc/sudoers.d | grep -q /usr/local/bin; then
+        ln -sf "$OPT/$c" "/usr/sbin/$c"
+    fi
+done
+for u in frostllm.slice frost-llm.service frost-llm-gateway.service frost-llm-warm.service \
+    frost-mode-quantum.service frost-mode-ai.service; do
     install -m 644 "$here/systemd/$u" "$UNITS/$u"
 done
 install -d -m 755 "$ETC"
+
+echo "== frost-mode (switch memory between the model and quantum runs)"
+install -d -m 755 /var/lib/frost-mode
+[ -f /var/lib/frost-mode/history ] || install -m 644 /dev/null /var/lib/frost-mode/history
+# Password-free switching for $user only: polkit allows starting the two switch units.
+sed "s/@USER@/$user/" "$here/desktop/50-frost-mode.rules.in" >/etc/polkit-1/rules.d/50-frost-mode.rules
+chmod 644 /etc/polkit-1/rules.d/50-frost-mode.rules
+echo "$user" >"$ETC/mode-users"
+chmod 644 "$ETC/mode-users"
+for d in frost-mode-quantum frost-mode-ai frost-mode-status; do
+    install -m 644 "$here/desktop/$d.desktop" "/usr/share/applications/$d.desktop"
+done
+install -d -m 755 /usr/share/bash-completion/completions
+install -m 644 "$here/desktop/frost-mode.bash" /usr/share/bash-completion/completions/frost-mode
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
 [ -f "$ETC/frost-llm.conf" ] || install -m 644 "$here/systemd/frost-llm.conf" "$ETC/frost-llm.conf"
 [ -f "$ETC/api-keys" ] || install -m 600 /dev/null "$ETC/api-keys"
 chmod 600 "$ETC/api-keys"
 sh "$OPT/frost-llm" apply
+if [ -n "$tools_only" ]; then
+    echo "tools updated (model, keys and pause state kept): frost-mode, frost-llm, menu entries"
+    exit 0
+fi
 
 echo "== model"
 sh "$OPT/frost-llm" pull

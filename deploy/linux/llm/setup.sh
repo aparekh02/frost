@@ -2,12 +2,20 @@
 # Run the local LLM on this Mac mini, sandboxed, with memory reserved for it, reachable from
 # your other devices over Tailscale with an API key.
 #
-#     deploy/linux/llm/setup.sh          # asks for your password once (pkexec)
+#     deploy/linux/llm/setup.sh            # asks for your password once (pkexec)
+#     deploy/linux/llm/setup.sh --update   # later: refresh the commands, services and menu
+#                                          # entries only (keeps model, keys, pause state)
 #
 # Needs the remote-access setup first (deploy/linux/remote/setup.sh) for Tailscale.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 host="${FROST_REMOTE_HOSTNAME:-frost-mini}"
+
+if [ "${1:-}" = --update ]; then
+    pkexec sh "$here/root.sh" --tools-only "$(id -un)"
+    echo "updated. Switch memory between the model and quantum runs with: frost-mode quantum | frost-mode ai"
+    exit 0
+fi
 
 echo "== root setup (Ollama, sandboxed services, memory reservation, model, API key)"
 pkexec sh "$here/root.sh" "$(id -un)"
@@ -49,5 +57,6 @@ Check from the other computer:
          -d '{"model":"$model","prompt":"Say hi in five words","stream":false}'
 
 On this machine:  frost-llm status | frost-llm ask "hello" | sudo frost-llm key add <device>
+Free its memory for quantum runs:  frost-mode quantum   (back: frost-mode ai; or frost-mode run <cmd>)
 (full name: $fqdn)
 MSG

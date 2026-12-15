@@ -5,6 +5,10 @@ Description=Frost local LLM: load the model
 After=frost-llm.service
 PartOf=frost-llm.service
 
+# Paused by `frost-mode quantum` (frost-llm pause): stay down until `frost-mode ai`,
+# across reboots and whatever else would start it.
+ConditionPathExists=!/var/lib/frost-mode/llm.paused
+
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/frost-llm/runtime.env

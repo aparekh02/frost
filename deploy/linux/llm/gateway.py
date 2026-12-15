@@ -230,6 +230,21 @@ class Proxy(BaseHTTPRequestHandler):
             self.wfile.write(data)
         self.status = code
 
+    def reply_down(self):
+        """The model server is not listening: paused on purpose (frost-mode quantum) or starting."""
+        if "state_file" not in self.cfg:  # the laptop-side forwarder: the gateway itself is unreachable
+            return self.reply(502, {"error": "frost-llm gateway unreachable"})
+        st = read_state(self.cfg["state_file"])
+        if st.get("MODE") == "quantum":
+            self.reply(503, {
+                "error": "the model on this machine is paused: its memory is lent to another job; "
+                         "it comes back with `frost-mode ai`",
+                "state": "paused", "since": st.get("SINCE", ""), "model": st.get("MODELS", ""),
+            }, {"Retry-After": "300"})
+        else:
+            self.reply(503, {"error": "the model server is starting; retry shortly", "state": "starting"},
+                       {"Retry-After": "10"})
+
     def read_body(self, limit):
         te = self.headers.get("Transfer-Encoding", "").lower()
         if "chunked" in te:
@@ -321,7 +336,11 @@ class Proxy(BaseHTTPRequestHandler):
             self.close_connection = True
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-        except (socket.timeout, ConnectionRefusedError, http.client.HTTPException, OSError) as e:
+        except ConnectionRefusedError:
+            if not self.status:
+                self.reply_down()
+            self.close_connection = True
+        except (socket.timeout, http.client.HTTPException, OSError) as e:
             if not self.status:
                 self.reply(502, {"error": "model server unavailable: %s" % e.__class__.__name__})
             self.close_connection = True
@@ -420,6 +439,20 @@ def keep_alive_arg(s):
         return s  # e.g. "30m"
 
 
+def read_state(path):
+    """frost-mode's state file (KEY=value lines); {} if absent or unreadable."""
+    out = {}
+    try:
+        with open(path or "", encoding="utf-8") as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and k and not k.startswith("#"):
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
 def cmd_serve(a):
     keys_path = a.keys or os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), "api-keys")
     keys = load_keys(keys_path)
@@ -439,6 +472,7 @@ def cmd_serve(a):
         "max_conns": a.max_conns,
         "trust_forwarded": host in ("127.0.0.1", "::1", "localhost"),
         "strip_headers": {"authorization", "x-api-key"},
+        "state_file": a.state_file,
     }
     srv = make_server(ServeHandler, (host, port), cfg)
     log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s" % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"]))
@@ -506,6 +540,7 @@ def main(argv=None):
     s.add_argument("--max-body-mb", type=int, default=64)
     s.add_argument("--max-conns", type=int, default=32)
     s.add_argument("--allow-non-local", action="store_true")
+    s.add_argument("--state-file", default="/var/lib/frost-mode/state", help="frost-mode state (to explain a paused model)")
     s.set_defaults(fn=cmd_serve)
     c = sub.add_parser("client")
     c.add_argument("--remote", required=True, help="e.g. http://frost-mini:11434")

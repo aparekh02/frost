@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Frost: AI mode
+GenericName=Bring the local AI model back
+Comment=Reload the local AI model exactly as it was before Quantum mode
+Exec=frost-mode ai --notify
+Icon=applications-development
+Terminal=false
+Categories=System;Utility;
+Keywords=frost;ai;llm;ollama;openultron;model;

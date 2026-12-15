@@ -97,3 +97,4 @@ submitted one at a time). The shared-memory race once blamed on this driver was 
   See `remote/README.md`.
 - `llm/`: run Ollama with `qwen3.5:2b` (OpenUltron's local model) in a sandbox, with memory
   reserved for it, behind an API key on your tailnet. `llm/setup.sh`; see `llm/README.md`.
+  `frost-mode quantum` / `frost-mode ai` hands that memory to quantum runs and back.

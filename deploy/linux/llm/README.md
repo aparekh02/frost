@@ -72,8 +72,8 @@ The model runs in its own cgroup (`frostllm.slice`), with these settings (`/etc/
 | keep-alive | forever | The model is loaded at boot and stays loaded. Clients can't unload it. |
 
 The reservation comes out of what other programs can use. A 30-qubit simulation (8 GiB plus
-headroom) won't fit next to it on 16 GB. Run `sudo frost-llm stop` first (or stay at ≤ 29 qubits),
-then `sudo frost-llm start` afterwards.
+headroom) won't fit next to it on 16 GB: switch to quantum mode first (next section), or stay
+at ≤ 29 qubits.
 
 Change the numbers in `/etc/frost-llm/frost-llm.conf`, then run `sudo frost-llm apply`.
 `frost-llm status` shows memory used, reserved and maximum.
@@ -125,6 +125,50 @@ What this setup uses instead:
 fb-cuda's own `nn` module (fused GEMM, attention, norms) is a separate path for code you write
 against fb-cuda. It doesn't run Ollama/GGUF models.
 
+## Quantum mode and AI mode (`frost-mode`)
+
+One command, anywhere on the mini, hands the memory back and forth between the model and
+CUDA-Q / fb-cuda quantum runs. No `sudo`, no password: you're the installing user.
+
+    frost-mode                        # which mode, memory free, how many qubits fit right now
+    frost-mode quantum                # pause the model: its memory is free for quantum runs
+    frost-mode ai                     # bring the model back exactly as it was
+    frost-mode run ./my-30-qubit-sim  # quantum mode for one command, then AI mode again
+    frost-mode history                # when it switched, and who switched it
+
+The KDE app menu has the same switches: **Frost: Quantum mode**, **Frost: AI mode** and
+**Frost: Mode status**. Each shows a notification when it's done.
+
+What `quantum` does:
+
+- Records what's loaded and how: model, context size, threads. It writes this to
+  `/var/lib/frost-mode/state` before anything stops.
+- Stops the model, so its memory (about 3.5 GiB, and the 4 GiB guarantee) goes back to the
+  system. Prints how much was freed.
+- Leaves a flag that keeps the model down until you say `ai`, **across reboots too**.
+  Nothing else can start it in the meantime: not a restart, not the gateway, not boot.
+- Keeps the gateway up. Your laptop gets `503` with `"state": "paused"` and a `Retry-After`
+  header, not a dead connection. OpenUltron treats that as "local model unavailable" and uses
+  its other routes.
+
+What `ai` does:
+
+- Checks that enough memory is actually free (at least the 4 GiB reservation). If a quantum
+  job still holds it, `ai` refuses and says so, and the model doesn't start out of memory.
+  Override with `frost-mode ai --force`.
+- Starts the model with the saved settings and **loads it before returning**. The first
+  request after `ai` is as fast as before the pause. Expect several seconds for qwen3.5:2b.
+
+`frost-mode run CMD` always switches back when CMD ends, also on failure or Ctrl-C, and
+returns CMD's exit code. If you were already in quantum mode, it leaves you there.
+
+About "saving context": your conversations live in the client. OpenUltron sends the whole
+history with every request, so a pause loses nothing. What the pause can't keep is the model's
+in-memory cache of that history (Ollama can't save it). The first reply after `ai` re-reads
+the conversation once: about a second for a short chat, but tens of seconds on the CPU for
+one near the 16k-token limit. A reply in progress when you switch is cut off, so switch
+between replies.
+
 ## Managing it
 
     frost-llm status                  # running?, memory used/reserved/max, loaded model, keys
@@ -132,22 +176,27 @@ against fb-cuda. It doesn't run Ollama/GGUF models.
     sudo frost-llm key add laptop     # new key (printed once); key list / key revoke NAME
     sudo frost-llm pull qwen3.5:4b    # another model (then set FROST_LLM_MODEL and apply)
     sudo frost-llm apply              # after editing /etc/frost-llm/frost-llm.conf
-    sudo frost-llm stop | start       # free / retake the reserved memory
+    frost-mode quantum | ai           # free / take back the model's memory (see above)
     frost-llm logs                    # follow logs (requests are logged by key name, never the key)
     sudo frost-llm uninstall [--purge]
 
-Updating Ollama: re-run `setup.sh`. It installs the latest release, or the release named in
+Updating these tools (not Ollama, not the model): `setup.sh --update`. It keeps keys, models
+and the current mode. Updating Ollama: re-run `setup.sh`. It installs the latest release, or the release named in
 `FROST_LLM_OLLAMA_VERSION=vX.Y.Z`, and keeps models and keys.
 
 ## Files
 
 | Path | What |
 |---|---|
-| `/opt/frost-llm/` | Ollama binary and CPU libraries, `gateway.py`, `frost-llm` |
+| `/opt/frost-llm/` | Ollama binary and CPU libraries, `gateway.py`, `frost-llm`, `frost-mode` |
+| `/var/lib/frost-mode/` | mode state (what to restore), pause flag, history, last switch output |
+| `/etc/polkit-1/rules.d/50-frost-mode.rules` | lets you (only) run the two switches without a password |
+| `/usr/share/applications/frost-mode-*.desktop` | the three menu entries |
 | `/etc/frost-llm/frost-llm.conf` | your settings |
 | `/etc/frost-llm/api-keys` | key names and SHA-256 hashes (root only) |
 | `/etc/frost-llm/runtime.env` | generated by `apply` |
 | `/etc/systemd/system/frost-llm*.service`, `frostllm.slice` (+ `.d/` drop-ins) | services |
+| `/etc/systemd/system/frost-mode-{quantum,ai}.service` | the two switches (fixed actions, sandboxed) |
 | `/var/lib/private/frost-llm/models` | downloaded models |
 | `~/.config/frost-llm/openultron.key` | your copy of the first key (only you can read it) |
 
@@ -161,9 +210,13 @@ Updating Ollama: re-run `setup.sh`. It installs the latest release, or the relea
 - **`429`.** Too many bad keys from that device. Wait five minutes.
 - **Slow first reply after boot.** The model loads in the background at boot
   (`frost-llm-warm.service`). `frost-llm status` shows when it's resident.
+- **`503 "state": "paused"` from the laptop.** The mini is in quantum mode. Run
+  `frost-mode ai` on it, or `frost-mode` to see since when and who switched it.
+- **`frost-mode ai` says memory is short.** A quantum run (or something else) still holds
+  it. `frost-mode` shows what's free. Finish that job, or `frost-mode ai --force`.
 - **Out of memory in the model's logs.** Raise `FROST_LLM_MEM_MAX`, or lower `FROST_LLM_CTX`,
   then `sudo frost-llm apply`.
 
 Developers: `python3 -m unittest deploy/linux/llm/test_gateway.py` runs the gateway tests
 (standard library only). They cover authentication, the endpoint policy, request shaping,
-streaming and the client forwarder.
+streaming, the client forwarder, and the paused/starting replies.

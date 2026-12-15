@@ -7,6 +7,10 @@ Description=Frost local LLM (Ollama, sandboxed)
 After=network-online.target
 Wants=network-online.target frost-llm-warm.service
 
+# Paused by `frost-mode quantum` (frost-llm pause): stay down until `frost-mode ai`,
+# across reboots and whatever else would start it.
+ConditionPathExists=!/var/lib/frost-mode/llm.paused
+
 [Service]
 Type=exec
 Slice=frostllm.slice

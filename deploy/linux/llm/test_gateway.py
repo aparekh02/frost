@@ -271,5 +271,68 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(gateway.shape_body(b"[1,2]", 1, 2, -1), b"[1,2]")
 
 
+
+class ModelDownTest(unittest.TestCase):
+    """The model server is stopped: paused on purpose (frost-mode quantum) vs starting."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.key = "fk_" + "c" * 40
+        kf = os.path.join(self.tmp.name, "api-keys")
+        with open(kf, "w") as f:
+            f.write("laptop %s\n" % gateway.digest(self.key))
+        self.state = os.path.join(self.tmp.name, "state")
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+        s.close()  # nothing listens here: connection refused, like a stopped Ollama
+        cfg = {
+            "upstream": gateway.Upstream("http://127.0.0.1:%d" % dead),
+            "keys": gateway.load_keys(kf),
+            "throttle": gateway.Throttle(),
+            "ctx": 0, "threads": 0, "keep_alive": -1, "max_body": 1 << 20,
+            "trust_forwarded": False, "strip_headers": {"authorization", "x-api-key"},
+            "state_file": self.state,
+        }
+        self.gw = gateway.make_server(gateway.ServeHandler, ("127.0.0.1", 0), cfg)
+        self.port = start(self.gw)
+
+    def tearDown(self):
+        self.gw.shutdown()
+        self.gw.server_close()
+        self.tmp.cleanup()
+
+    def ask(self, key=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/api/chat", body=b'{"model":"m"}', headers={"Authorization": "Bearer " + (key or self.key)})
+        r = c.getresponse()
+        body = json.loads(r.read())
+        c.close()
+        return r, body
+
+    def test_paused(self):
+        with open(self.state, "w") as f:
+            f.write("MODE=quantum\nSINCE=2026-12-15T10:00:00\nMODELS=qwen3.5:2b\n")
+        r, body = self.ask()
+        self.assertEqual(r.status, 503)
+        self.assertEqual(body["state"], "paused")
+        self.assertEqual(body["model"], "qwen3.5:2b")
+        self.assertEqual(r.getheader("Retry-After"), "300")
+
+    def test_starting(self):
+        with open(self.state, "w") as f:
+            f.write("MODE=ai\n")
+        r, body = self.ask()
+        self.assertEqual((r.status, body["state"], r.getheader("Retry-After")), (503, "starting", "10"))
+        os.unlink(self.state)  # no state file at all: same answer
+        self.assertEqual(self.ask()[1]["state"], "starting")
+
+    def test_paused_state_needs_a_key(self):
+        with open(self.state, "w") as f:
+            f.write("MODE=quantum\n")
+        r, body = self.ask("fk_" + "z" * 40)
+        self.assertEqual(r.status, 401)
+        self.assertNotIn("state", body)
+
 if __name__ == "__main__":
     unittest.main()
