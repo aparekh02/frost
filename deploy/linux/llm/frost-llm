@@ -171,9 +171,20 @@ FROST_LLM_MODEL=$model
 FROST_LLM_CTX=$ctx
 FROST_LLM_THREADS=$threads
 EOF
+    # SELinux labels on the binaries (an unpack-and-move leaves tmp_t, which systemd may not run)
+    command -v restorecon >/dev/null && restorecon -RF "$OPT"
     systemctl daemon-reload
     systemctl enable frost-llm.service frost-llm-gateway.service >/dev/null 2>&1
-    systemctl restart frost-llm.service frost-llm-gateway.service
+    if ! systemctl restart frost-llm.service frost-llm-gateway.service; then
+        echo "--- frost-llm did not start; what systemd says:" >&2
+        systemctl status frost-llm.service --no-pager -l -n 0 2>&1 | sed -n '1,12p' >&2
+        journalctl -u frost-llm.service -b --no-pager -n 25 -o cat >&2 2>&1
+        if command -v getenforce >/dev/null && [ "$(getenforce)" = Enforcing ]; then
+            echo "--- recent SELinux denials:" >&2
+            journalctl -b --no-pager -n 400 2>/dev/null | grep -i 'avc:.*denied' | tail -n 5 >&2
+        fi
+        die "frost-llm.service failed to start (details above)"
+    fi
     [ -e "$PAUSED" ] && echo "note: the model is paused (frost-mode quantum); these settings apply on frost-mode ai"
     echo "applied: model $model, memory reserved $mmin / max $mmax, ctx $ctx, cores ${cpus:-any} (threads ${threads:-auto}), $gpu"
 }

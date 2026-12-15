@@ -75,6 +75,9 @@ if [ -z "$tools_only" ]; then install_ollama; fi
 [ -x "$OPT/bin/ollama" ] || { echo "Ollama is not installed yet: run setup.sh without --update first" >&2; exit 1; }
 chown -R root:root "$OPT"
 chmod -R go-w "$OPT"
+# SELinux: the archive was unpacked in /var/tmp and moved here, and `mv` keeps the tmp_t
+# label, which systemd may not execute (status 203/EXEC). Give everything /opt's labels.
+command -v restorecon >/dev/null && restorecon -RF "$OPT"
 
 echo "== services"
 install -m 755 "$here/gateway.py" "$OPT/gateway.py"
