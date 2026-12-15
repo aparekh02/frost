@@ -142,6 +142,10 @@ fi
 
 echo "== smoke test through the gateway"
 if [ -r "$keyfile" ]; then
+    for _ in $(seq 30); do # the gateway was just restarted for the new key
+        curl -fsS --max-time 2 http://127.0.0.1:11435/healthz >/dev/null 2>&1 && break
+        sleep 1
+    done
     model=$(sed -n 's/^FROST_LLM_MODEL=//p' "$ETC/runtime.env")
     t0=$(date +%s.%N)
     out=$(curl -fsS --max-time 300 -H "Authorization: Bearer $(cat "$keyfile")" http://127.0.0.1:11435/api/generate \
@@ -151,7 +155,9 @@ if [ -r "$keyfile" ]; then
     if [ -n "$out" ]; then
         echo "model says: $out  ($(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}') s, including the first load)"
     else
-        echo "smoke test FAILED; see: journalctl -u frost-llm -u frost-llm-gateway -n 80" >&2
+        echo "smoke test FAILED. What the services say:" >&2
+        systemctl --no-pager status frost-llm-gateway.service frost-llm.service 2>&1 | head -n 30 >&2
+        journalctl -b --no-pager -o cat -n 40 -u frost-llm-gateway -u frost-llm -u frost-llm-warm >&2
         exit 1
     fi
 fi

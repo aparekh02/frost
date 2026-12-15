@@ -8,7 +8,10 @@ After=frost-llm.service
 Wants=frost-llm.service
 
 [Service]
-Type=exec
+# notify: the gateway signals READY once it is listening, so a (re)start only completes when
+# requests can actually be served, and a gateway that dies on startup fails the start loudly.
+Type=notify
+NotifyAccess=main
 EnvironmentFile=/etc/frost-llm/runtime.env
 ExecStart=/usr/bin/python3 -I /opt/frost-llm/gateway.py serve --listen 127.0.0.1:11435 --upstream http://127.0.0.1:11434 --ctx ${FROST_LLM_CTX} --threads ${FROST_LLM_THREADS}
 LoadCredential=api-keys:/etc/frost-llm/api-keys

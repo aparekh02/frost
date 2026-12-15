@@ -497,7 +497,7 @@ real run is on the mini.
 
 **Tested here:**
 
-- **Gateway:** 19 automated tests against a fake Ollama:
+- **Gateway:** 21 automated tests against a fake Ollama:
   - authentication, the throttle, and the endpoint policy;
   - request shaping, body limits, chunked uploads and streaming latency;
   - the laptop forwarder;

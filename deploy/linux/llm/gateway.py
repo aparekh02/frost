@@ -439,6 +439,21 @@ def keep_alive_arg(s):
         return s  # e.g. "30m"
 
 
+def sd_notify(msg):
+    """Tell systemd (Type=notify) we're listening, so `systemctl restart` returns only then."""
+    path = os.environ.get("NOTIFY_SOCKET", "")
+    if not path:
+        return
+    if path.startswith("@"):  # abstract socket
+        path = "\0" + path[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(path)
+            s.sendall(msg.encode())
+    except OSError as e:
+        log("sd_notify failed: %s" % e)
+
+
 def read_state(path):
     """frost-mode's state file (KEY=value lines); {} if absent or unreadable."""
     out = {}
@@ -476,6 +491,7 @@ def cmd_serve(a):
     }
     srv = make_server(ServeHandler, (host, port), cfg)
     log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s" % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"]))
+    sd_notify("READY=1\nSTATUS=serving %s with %d key(s)" % (a.listen, len(keys)))
     srv.serve_forever()
 
 

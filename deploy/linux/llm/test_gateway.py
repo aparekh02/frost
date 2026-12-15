@@ -334,5 +334,33 @@ class ModelDownTest(unittest.TestCase):
         self.assertEqual(r.status, 401)
         self.assertNotIn("state", body)
 
+
+class SdNotifyTest(unittest.TestCase):
+    def test_ready_reaches_systemd_socket(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "notify")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            srv.bind(path)
+            srv.settimeout(2)
+            old = os.environ.get("NOTIFY_SOCKET")
+            os.environ["NOTIFY_SOCKET"] = path
+            try:
+                gateway.sd_notify("READY=1")
+                self.assertEqual(srv.recv(64), b"READY=1")
+            finally:
+                srv.close()
+                if old is None:
+                    del os.environ["NOTIFY_SOCKET"]
+                else:
+                    os.environ["NOTIFY_SOCKET"] = old
+
+    def test_no_socket_is_a_no_op(self):
+        old = os.environ.pop("NOTIFY_SOCKET", None)
+        try:
+            gateway.sd_notify("READY=1")
+        finally:
+            if old is not None:
+                os.environ["NOTIFY_SOCKET"] = old
+
 if __name__ == "__main__":
     unittest.main()
