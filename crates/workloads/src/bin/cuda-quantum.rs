@@ -92,12 +92,14 @@ fn main() -> anyhow::Result<()> {
         q.cx(0, target)?;
     }
     let t_q = std::time::Instant::now();
-    let counts = q.sample(shots, seed)?; // histogram over basis states, len = 2^qubits
+    // Sparse histogram (outcome, count): works for any register size up to 30 qubits.
+    let counts = q.sample_sparse(shots, seed)?;
     let q_ms = t_q.elapsed().as_secs_f64() * 1e3;
 
-    let dim = 1usize << qubits;
-    let ghz_zero = counts[0] as u32;
-    let ghz_ones = counts[dim - 1] as u32;
+    let all_ones = (1u64 << qubits) - 1;
+    let count_of = |x: u64| counts.iter().filter(|c| c.0 == x).map(|c| c.1).sum::<usize>() as u32;
+    let ghz_zero = count_of(0);
+    let ghz_ones = count_of(all_ones);
     let ghz_other = shots as u32 - ghz_zero - ghz_ones;
     // A good GHZ state collapses only to |0..0> or |1..1>.
     let ghz_ok = ghz_other == 0;
@@ -117,6 +119,7 @@ fn main() -> anyhow::Result<()> {
             "other": ghz_other,
             "ok": ghz_ok,
             "ms": q_ms,
+            "engine": q.engine_name(),
         },
     }));
     Ok(())

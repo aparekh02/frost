@@ -34,11 +34,21 @@
 //! SPIR-V in-process, device pointers are host-visible GPU memory (still unified, still a
 //! plain `memcpy`), the quantum statevector gates and the tiled SGEMM are GLSL compute
 //! shaders, and the same C ABI in [`driver`] builds as `libfb_cuda.so`.
+//!
+//! ## Scale
+//!
+//! * [`quantum`] simulates up to **30 qubits** (an 8 GiB statevector) on a 16 GB machine:
+//!   chunked unified-memory storage, f64 gate fusion, tiled multi-gate passes on the GPU
+//!   (or all CPU cores), and streaming f64 readouts. Design in [`qsim`].
+//! * [`nn`] provides the neural-network building blocks (fused GEMM + bias + activation,
+//!   softmax, layer/RMS norm, attention) on the GPU stream with CPU fallbacks.
 
 pub mod accel;
 pub mod driver;
 pub mod gemm;
 pub mod neon;
+pub mod nn;
+pub mod qsim;
 pub mod quantum;
 pub mod translate;
 

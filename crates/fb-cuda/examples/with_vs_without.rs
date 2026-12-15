@@ -195,8 +195,8 @@ fn cpu_qft_ms(n: u32) -> f64 {
 }
 
 fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
-    println!("\n== CUDA-Q-style QFT (statevector)  —  GPU vs CPU ==");
-    println!("{:>8}  {:>12}  {:>12}  {:>9}", "qubits", "GPU ms", "CPU ms", "speedup");
+    println!("\n== CUDA-Q-style QFT (statevector)  —  fb-cuda vs a naive f64 CPU loop ==");
+    println!("{:>8}  {:>12}  {:>12}  {:>9}  {:>7}  {}", "qubits", "fb-cuda ms", "naive ms", "speedup", "passes", "engine");
     // Warmup: compile the quantum gate pipeline once so timings below are steady-state.
     {
         let mut w = QuantumState::new(rt, 4).unwrap();
@@ -204,7 +204,7 @@ fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
         w.cphase(1, 0, 0.5).unwrap();
         w.flush().unwrap();
     }
-    for &n in &[12u32, 16, 20] {
+    for &n in &[12u32, 16, 20, 22] {
         let t = Instant::now();
         let mut q = QuantumState::new(rt, n).unwrap();
         for j in 0..n {
@@ -218,7 +218,15 @@ fn bench_quantum(rt: &std::sync::Arc<CudaRuntime>) {
         let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let cpu_ms = cpu_qft_ms(n);
-        println!("{:>8}  {:>12.3}  {:>12.3}  {:>8.1}x", n, gpu_ms, cpu_ms, cpu_ms / gpu_ms);
+        println!(
+            "{:>8}  {:>12.3}  {:>12.3}  {:>8.1}x  {:>7}  {}",
+            n,
+            gpu_ms,
+            cpu_ms,
+            cpu_ms / gpu_ms,
+            q.stats().sweeps,
+            q.engine_name()
+        );
     }
 }
 

@@ -20,6 +20,7 @@
 //!   for large ones.
 
 use crate::gemm::GemmBackend;
+use crate::nn::Activation;
 use crate::{translate, Arg, DevicePtr, KernelSig};
 use anyhow::{anyhow, bail, Context, Result};
 use fb_gpu::{Gpu, GpuBuffer, GpuQueue, InFlight, Kernel};
@@ -31,6 +32,20 @@ const MAX_POOL: usize = 64;
 
 /// Most launches recorded before the stream is submitted without waiting.
 pub const STREAM_MAX: usize = 256;
+
+/// Most raw submissions in flight at once in [`CudaRuntime::run_raw`].
+pub(crate) const RAW_WINDOW: usize = 4;
+
+/// One dispatch of a fixed-size kernel over explicit device pointers (binding `i` =
+/// `binds[i]`, from that address to the end of its allocation). `groups` workgroups are
+/// folded into a 2-D grid when they exceed the device's X limit; kernels must derive their
+/// linear id as `x + y * gl_NumWorkGroups.x` and ignore the overshoot.
+pub(crate) struct RawDispatch {
+    pub kernel: Arc<Kernel>,
+    pub binds: Vec<DevicePtr>,
+    pub push: Vec<u8>,
+    pub groups: u64,
+}
 
 /// One recorded launch.
 struct Rec {
@@ -319,6 +334,7 @@ impl CudaRuntime {
     /// Encode a sequence of dispatches of `func` over one state buffer, each with its own
     /// parameter block, into one submission (barriers between them), then wait. The
     /// parameter blocks are packed into a storage buffer and selected by index (binding 1).
+    #[allow(dead_code)] // superseded by `run_raw` (quantum tile engine); kept for custom kernels
     pub(crate) fn dispatch_serial(&self, func: &Function, state: DevicePtr, ops: &[(Vec<u8>, usize)]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
@@ -343,6 +359,59 @@ impl CudaRuntime {
             bail!("quantum gate batch failed: {}", d.error.unwrap_or_default());
         }
         Ok(())
+    }
+
+    /// Submit `batches` in order, one command buffer per batch (barriers between its
+    /// dispatches), keeping at most [`RAW_WINDOW`] submissions in flight, then wait for all
+    /// of them and surface the first error. Engines that schedule their own kernels (the
+    /// quantum tile engine) use this to keep every command buffer short: the Apple GPU under
+    /// Asahi has no preemption for compute, so one multi-second submission can trip the
+    /// firmware/kernel watchdog, while many short ones cannot.
+    pub(crate) fn run_raw(&self, batches: &[Vec<RawDispatch>]) -> Result<()> {
+        self.flush()?; // stream order: earlier launches first
+        let lim = self.gpu.limits();
+        let maxx = lim.max_compute_work_group_count[0].max(1) as u64;
+        let maxy = lim.max_compute_work_group_count[1].max(1) as u64;
+        let range = lim.max_storage_buffer_range as u64;
+        let mut inflight: std::collections::VecDeque<InFlight> = std::collections::VecDeque::new();
+        let mut err: Option<String> = None;
+        let settle = |f: InFlight, err: &mut Option<String>| {
+            let d = f.wait();
+            if !d.ok && err.is_none() {
+                *err = Some(d.error.unwrap_or_else(|| "unknown GPU error".into()));
+            }
+        };
+        for batch in batches {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut b = self.gpu.batch_on(&self.queue)?;
+            for d in batch {
+                let mut binds = Vec::with_capacity(d.binds.len());
+                for &p in &d.binds {
+                    let (buf, off, rem) = self.resolve(p)?;
+                    binds.push((buf, off, rem.min(range)));
+                }
+                let gx = d.groups.clamp(1, maxx);
+                let gy = d.groups.div_ceil(gx).max(1);
+                if gy > maxy {
+                    bail!("dispatch of {} workgroups exceeds the device grid limit", d.groups);
+                }
+                let refs: Vec<(&GpuBuffer, u64, u64)> = binds.iter().map(|(b, o, l)| (&**b, *o, *l)).collect();
+                b.dispatch(&d.kernel, &refs, &d.push, [gx as u32, gy as u32, 1])?;
+            }
+            inflight.push_back(b.commit());
+            while inflight.len() > RAW_WINDOW {
+                settle(inflight.pop_front().unwrap(), &mut err);
+            }
+        }
+        while let Some(f) = inflight.pop_front() {
+            settle(f, &mut err);
+        }
+        match err {
+            Some(e) => bail!("GPU batch failed: {e}"),
+            None => Ok(()),
+        }
     }
 
     /// `cudaDeviceSynchronize`: wait for every enqueued launch; surface the first error.
@@ -375,6 +444,27 @@ impl CudaRuntime {
     /// (drains the stream first) and is complete on return.
     #[allow(clippy::too_many_arguments)]
     pub fn sgemm(&self, m: usize, n: usize, k: usize, alpha: f32, a: DevicePtr, b: DevicePtr, beta: f32, c: DevicePtr) -> Result<()> {
+        self.sgemm_ex(m, n, k, alpha, a, b, beta, c, None, Activation::None)
+    }
+
+    /// [`CudaRuntime::sgemm`] with a fused epilogue:
+    /// `C = act(alpha * A · B + beta * C + bias)`, `bias` a length-`n` row vector added to
+    /// every row. On the GPU the epilogue runs in the GEMM's store (no extra pass over C).
+    /// The building block of [`crate::nn::Nn::linear`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_ex(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: DevicePtr,
+        b: DevicePtr,
+        beta: f32,
+        c: DevicePtr,
+        bias: Option<DevicePtr>,
+        act: Activation,
+    ) -> Result<()> {
         if m == 0 || n == 0 {
             return Ok(());
         }
@@ -382,6 +472,10 @@ impl CudaRuntime {
         self.check_range(a, m.saturating_mul(k).saturating_mul(f))?;
         self.check_range(b, k.saturating_mul(n).saturating_mul(f))?;
         self.check_range(c, m.saturating_mul(n).saturating_mul(f))?;
+        if let Some(bp) = bias {
+            self.check_range(bp, n * f)?;
+        }
+        let epi = bias.is_some() || act != Activation::None;
         let backend = match self.gemm_backend.load(Ordering::Relaxed) {
             1 => GemmBackend::Gpu,
             2 => GemmBackend::Cpu,
@@ -397,6 +491,11 @@ impl CudaRuntime {
             self.drain_if_busy()?;
             // Device pointers are the host mapping of CPU-cached unified memory.
             unsafe { crate::neon::sgemm(m, n, k, alpha, a as *const f32, b as *const f32, beta, c as *mut f32) };
+            if epi {
+                let cs = unsafe { std::slice::from_raw_parts_mut(c as *mut f32, m * n) };
+                let bs = bias.map(|bp| unsafe { std::slice::from_raw_parts(bp as *const f32, n) });
+                crate::nn::cpu::bias_act(cs, n, bs, act);
+            }
             return Ok(());
         }
         // 128x128 tiles (TM 8) need enough rows and columns to fill the GPU; skinny or
@@ -409,11 +508,13 @@ impl CudaRuntime {
         let tile = 16 * tm;
         let kern = {
             let mut g = self.gemm.lock().unwrap();
-            match g.get(&tm) {
+            let key = tm | (epi as usize) << 8;
+            match g.get(&key) {
                 Some(k) => k.clone(),
                 None => {
-                    let k = Arc::new(self.gpu.compile_kernel("sgemm_rb", &gemm_rb_glsl(tm), true)?);
-                    g.insert(tm, k.clone());
+                    let name = if epi { "sgemm_rb_epi" } else { "sgemm_rb" };
+                    let k = Arc::new(self.gpu.compile_kernel(name, &gemm_rb_glsl(tm, epi), true)?);
+                    g.insert(key, k.clone());
                     k
                 }
             }
@@ -427,7 +528,17 @@ impl CudaRuntime {
         }
         push.extend_from_slice(&alpha.to_le_bytes());
         push.extend_from_slice(&beta.to_le_bytes());
-        self.record(Rec { k: kern, binds: vec![(ab, ao, al), (bb, bo, bl), (cb, co, cl)], push, groups: [n.div_ceil(tile) as u32, m.div_ceil(tile) as u32, 1] })
+        let mut binds = vec![(ab, ao, al), (bb, bo, bl), (cb.clone(), co, cl)];
+        if epi {
+            push.extend_from_slice(&(act as u32).to_le_bytes());
+            push.extend_from_slice(&(bias.is_some() as u32).to_le_bytes());
+            // Without a bias the binding is never read; C stands in for it.
+            binds.push(match bias {
+                Some(bp) => self.resolve(bp)?,
+                None => (cb, co, cl),
+            });
+        }
+        self.record(Rec { k: kern, binds, push, groups: [n.div_ceil(tile) as u32, m.div_ceil(tile) as u32, 1] })
     }
 
     /// [`CudaRuntime::sgemm`] followed by [`CudaRuntime::synchronize`].
@@ -462,7 +573,7 @@ pub fn gemm_on_cpu(m: usize, n: usize, k: usize) -> bool {
 /// Accumulators are named scalars, never a dynamically indexed local array (that goes
 /// through scratch memory, which read back zeros on Gravity). TM = 8 (128×128 tiles,
 /// 64 accumulators) is the default; TM = 4 suits small or skinny shapes.
-fn gemm_rb_glsl(tm: usize) -> String {
+fn gemm_rb_glsl(tm: usize, epi: bool) -> String {
     let tile = 16 * tm;
     let bk = if tm >= 8 { 8 } else { 16 };
     let loads = tile * bk / 256;
@@ -471,10 +582,20 @@ fn gemm_rb_glsl(tm: usize) -> String {
     s += "layout(std430, set = 0, binding = 0) readonly buffer A_ { float A[]; };\n";
     s += "layout(std430, set = 0, binding = 1) readonly buffer B_ { float B[]; };\n";
     s += "layout(std430, set = 0, binding = 2) buffer C_ { float C[]; };\n";
-    s += "layout(push_constant) uniform P { uint M; uint N; uint K; float alpha; float beta; } p;\n";
+    if epi {
+        s += "layout(std430, set = 0, binding = 3) readonly buffer Bias_ { float bias[]; };\n";
+        s += "layout(push_constant) uniform P { uint M; uint N; uint K; float alpha; float beta; uint act; uint has_bias; } p;\n";
+        s += crate::nn::ACT_GLSL;
+    } else {
+        s += "layout(push_constant) uniform P { uint M; uint N; uint K; float alpha; float beta; } p;\n";
+    }
     // 1-D shared arrays: naga reads `float X[a][b]` with swapped extents (see translate.rs).
     s += &format!("shared float As[{bk} * {tile}];\nshared float Bs[{bk} * {tile}];\n");
-    s += "void st(uint r, uint c, float v) {\n    if (r < p.M && c < p.N) {\n        uint idx = r * p.N + c;\n        float prev = p.beta == 0.0 ? 0.0 : p.beta * C[idx];\n        C[idx] = p.alpha * v + prev;\n    }\n}\n";
+    if epi {
+        s += "void st(uint r, uint c, float v) {\n    if (r < p.M && c < p.N) {\n        uint idx = r * p.N + c;\n        float prev = p.beta == 0.0 ? 0.0 : p.beta * C[idx];\n        float o = p.alpha * v + prev;\n        if (p.has_bias != 0u) { o += bias[c]; }\n        C[idx] = act_fn(o, p.act);\n    }\n}\n";
+    } else {
+        s += "void st(uint r, uint c, float v) {\n    if (r < p.M && c < p.N) {\n        uint idx = r * p.N + c;\n        float prev = p.beta == 0.0 ? 0.0 : p.beta * C[idx];\n        C[idx] = p.alpha * v + prev;\n    }\n}\n";
+    }
     s += "void main() {\n    uint tid = gl_LocalInvocationID.x;\n    uint tx = tid & 15u;\n    uint ty = tid >> 4u;\n";
     s += &format!("    uint row0 = gl_WorkGroupID.y * {tile}u;\n    uint col0 = gl_WorkGroupID.x * {tile}u;\n");
     for i in 0..tm {
@@ -599,6 +720,14 @@ impl Function {
                 cache.lock().unwrap().insert(block, p.clone());
                 Ok(p)
             }
+        }
+    }
+
+    /// The compiled pipeline of a fixed-workgroup kernel (from [`CudaRuntime::load_glsl`]).
+    pub(crate) fn fixed_kernel(&self) -> Result<Arc<Kernel>> {
+        match &self.entry.kind {
+            Kind::Fixed(k) => Ok(k.clone()),
+            Kind::Cuda { .. } => bail!("`{}` is not a fixed-size kernel", self.entry.sig.name),
         }
     }
 
