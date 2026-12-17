@@ -89,6 +89,31 @@ ALLOW_EXACT = {
 ALLOW_PREFIX = {("GET", "/v1/models/")}
 # Native endpoints whose JSON body gets the reserved shape forced on it.
 SHAPED = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings"}
+# OpenAI-compatible endpoints: only keep_alive is shaped (Ollama honours it in the body).
+OPENAI_SHAPED = {"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"}
+
+
+def model_id(name):
+    """Ollama's canonical name: a bare name means its :latest tag."""
+    name = (name or "").strip()
+    return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+
+def keep_alive_for(cfg, raw):
+    """The keep_alive to force on a request. Resident models get cfg["keep_alive"] (forever:
+    loaded at boot, never unloaded). With a resident list configured, every other model gets
+    cfg["on_demand_keep_alive"]: it loads when asked for and unloads after that long idle,
+    whatever the client sent, so no client can pin a big model in memory."""
+    resident = cfg.get("resident")
+    if not resident:
+        return cfg["keep_alive"]
+    try:
+        model = json.loads(raw.decode("utf-8")).get("model", "")
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        return cfg["keep_alive"]
+    if model_id(model) in resident:
+        return cfg["keep_alive"]
+    return cfg.get("on_demand_keep_alive", "30m")
 
 
 def log(msg):
@@ -177,7 +202,8 @@ def shape_body(raw, ctx, threads, keep_alive):
         opts["num_ctx"] = ctx
     if threads:
         opts["num_thread"] = threads
-    body["options"] = opts
+    if opts:
+        body["options"] = opts
     if keep_alive is not None:
         body["keep_alive"] = keep_alive
     return json.dumps(body, separators=(",", ":")).encode()
@@ -411,7 +437,9 @@ class ServeHandler(Proxy):
             return shown
         body = self.read_body(cfg["max_body"])
         if self.command == "POST" and path in SHAPED:
-            body = shape_body(body, cfg["ctx"], cfg["threads"], cfg["keep_alive"])
+            body = shape_body(body, cfg["ctx"], cfg["threads"], keep_alive_for(cfg, body))
+        elif self.command == "POST" and path in OPENAI_SHAPED:
+            body = shape_body(body, 0, 0, keep_alive_for(cfg, body))
         self.forward(cfg["upstream"], raw_path, body, {})
         return shown
 
@@ -508,6 +536,8 @@ def cmd_serve(a):
         "ctx": a.ctx,
         "threads": a.threads,
         "keep_alive": keep_alive_arg(a.keep_alive),
+        "resident": {model_id(m) for m in re.split(r"[,\s]+", a.resident or "") if m},
+        "on_demand_keep_alive": keep_alive_arg(a.on_demand_keep_alive),
         "max_body": a.max_body_mb << 20,
         "max_conns": a.max_conns,
         "trust_forwarded": host in ("127.0.0.1", "::1", "localhost"),
@@ -515,7 +545,9 @@ def cmd_serve(a):
         "state_file": a.state_file,
     }
     srv = make_server(ServeHandler, (host, port), cfg)
-    log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s" % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"]))
+    log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s resident=%s on-demand keep_alive=%s"
+        % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"], ",".join(sorted(cfg["resident"])) or "all",
+           cfg["on_demand_keep_alive"]))
     sd_notify("READY=1\nSTATUS=serving %s with %d key(s)" % (a.listen, len(keys)))
     srv.serve_forever()
 
@@ -585,6 +617,9 @@ def main(argv=None):
     s.add_argument("--ctx", type=int, default=0, help="force options.num_ctx on native requests (0 = leave as sent)")
     s.add_argument("--threads", type=int, default=0, help="force options.num_thread on native requests (0 = leave as sent)")
     s.add_argument("--keep-alive", default="-1", help="force keep_alive (-1 = stay loaded; 'client' = leave as sent)")
+    s.add_argument("--resident", default="", help="comma-separated models that get --keep-alive; others get "
+                   "--on-demand-keep-alive (default: every model gets --keep-alive)")
+    s.add_argument("--on-demand-keep-alive", default="30m", help="keep_alive forced on non-resident models (default %(default)s)")
     s.add_argument("--max-body-mb", type=int, default=64, help="largest request body in MiB (default %(default)s)")
     s.add_argument("--max-conns", type=int, default=32, help="concurrent requests before 503 (default %(default)s)")
     s.add_argument("--allow-non-local", action="store_true", help="allow a non-localhost --listen (use tailscale serve instead)")

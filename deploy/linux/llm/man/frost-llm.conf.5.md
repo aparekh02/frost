@@ -34,6 +34,19 @@ restarts the model. If the model is paused, the new settings take effect at **fr
     model counts against **FROST_LLM_MEM_MAX**: qwen2.5-coder:7b takes about 5.5 GiB at
     context 16384, qwen3.5:2b about 3 GiB.
 
+**FROST_LLM_ONDEMAND_MODELS**="*name* ..." (default empty)
+:   Models loaded only when a request asks for one, and unloaded after
+    **FROST_LLM_ONDEMAND_KEEP_ALIVE** idle. The gateway forces that keep_alive on every
+    request for them (native and **/v1**), so no client can pin one in memory. Each still
+    needs room under **FROST_LLM_MEM_MAX** while loaded.
+
+**FROST_LLM_ONDEMAND_KEEP_ALIVE**=*duration* (default **30m**)
+:   Idle time before an on-demand model unloads, such as **30m**, **1h** or **600s**.
+
+**FROST_LLM_KV_CACHE**=**q8_0** | **f16** | **q4_0** (default **q8_0**)
+:   Precision of the context (KV) cache. **q8_0** halves it next to **f16** with negligible
+    quality loss; **q4_0** halves it again at some cost.
+
 **FROST_LLM_MEM_MIN**=*size* (default **4G**)
 :   Memory reserved for the model: cgroup v2 **memory.min**, on both *frostllm.slice* and
     *frost-llm.service*. The kernel does not reclaim this memory from the model, whatever

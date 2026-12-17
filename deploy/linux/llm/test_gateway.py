@@ -101,6 +101,8 @@ class GatewayTest(unittest.TestCase):
             "ctx": 16384,
             "threads": 4,
             "keep_alive": -1,
+            "resident": {"qwen3.5:2b"},
+            "on_demand_keep_alive": "30m",
             "max_body": 1 << 20,
             "trust_forwarded": True,
             "strip_headers": {"authorization", "x-api-key"},
@@ -200,10 +202,30 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(sent["options"]["temperature"], 0.2)
         self.assertEqual(sent["keep_alive"], -1)
         self.assertEqual(sent["messages"], [])
-        # OpenAI-compatible bodies pass untouched (Ollama applies the model's defaults).
-        oai = json.dumps({"model": "qwen3.5:2b", "messages": [{"role": "user", "content": "hi"}]})
-        self.req("POST", "/v1/chat/completions", body=oai, headers=self.auth())
-        self.assertEqual(json.loads(FakeOllama.seen[-1][3]), json.loads(oai))
+        # OpenAI-compatible bodies only get keep_alive (Ollama applies the model's defaults).
+        oai = {"model": "qwen3.5:2b", "messages": [{"role": "user", "content": "hi"}]}
+        self.req("POST", "/v1/chat/completions", body=json.dumps(oai), headers=self.auth())
+        self.assertEqual(json.loads(FakeOllama.seen[-1][3]), {**oai, "keep_alive": -1})
+
+    def test_only_resident_models_are_pinned(self):
+        def sent(path, model, extra=""):
+            FakeOllama.seen.clear()
+            body = ('{"model":"%s","keep_alive":-1%s}' % (model, extra)).encode()
+            self.req("POST", path, body=body, headers=self.auth())
+            return json.loads(FakeOllama.seen[-1][3])
+        # The resident model stays loaded forever, native or /v1.
+        self.assertEqual(sent("/api/chat", "qwen3.5:2b")["keep_alive"], -1)
+        self.assertEqual(sent("/v1/chat/completions", "qwen3.5:2b")["keep_alive"], -1)
+        # Anything else unloads after the on-demand idle time, even if the client asks for -1.
+        b = sent("/api/chat", "qwen2.5-coder:7b")
+        self.assertEqual(b["keep_alive"], "30m")
+        self.assertEqual(b["options"]["num_ctx"], 16384)
+        v = sent("/v1/chat/completions", "qwen2.5-coder:7b", ',"tools":[]')
+        self.assertEqual(v["keep_alive"], "30m")
+        self.assertNotIn("options", v)  # /v1 bodies only get keep_alive
+        self.assertEqual(v["tools"], [])
+        self.assertEqual(gateway.model_id("qwen3.5"), "qwen3.5:latest")
+        self.assertEqual(gateway.model_id("hf.co/x/y:Q4"), "hf.co/x/y:Q4")
 
     def test_body_limit(self):
         r, _ = self.req("POST", "/api/chat", body=b"x" * (2 << 20), headers=self.auth())
