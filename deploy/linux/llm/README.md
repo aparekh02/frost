@@ -86,7 +86,15 @@ Expect 5–15 minutes, mostly downloading.
 
 ## Use it from another computer
 
-The computer must be on your tailnet (Tailscale app, same account). Copy the key once:
+The computer must be on your tailnet (Tailscale app, same account).
+
+**Quickest (OpenUltron):** from a clone of this repo on the laptop, run
+`sh deploy/linux/llm/macbook-setup.sh ~/OpenUltron` (the path to your OpenUltron checkout).
+It copies the key over Tailscale to `~/.frost-llm.key`, sets `OLLAMA_HOST`,
+`ULTRON_CODE_MODEL` and `OMNIROUTE_LOCAL_FALLBACK` in OpenUltron's `.env` (with a backup),
+and checks the gateway answers. Restart Ultron afterwards. Run it again after a key rotation.
+
+To do it by hand instead, copy the key once:
 
     scp user@frost-mini:.config/frost-llm/openultron.key ~/.frost-llm.key
 
