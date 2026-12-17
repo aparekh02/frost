@@ -13,7 +13,7 @@ ConditionPathExists=!/var/lib/frost-mode/llm.paused
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/frost-llm/runtime.env
-ExecStart=/usr/bin/python3 -I /opt/frost-llm/gateway.py warm --model ${FROST_LLM_MODEL} --ctx ${FROST_LLM_CTX} --threads ${FROST_LLM_THREADS} --wait 180
+ExecStart=/usr/bin/python3 -I /opt/frost-llm/gateway.py warm --model ${FROST_LLM_MODELS} --ctx ${FROST_LLM_CTX} --threads ${FROST_LLM_THREADS} --wait 180
 TimeoutStartSec=600
 DynamicUser=yes
 NoNewPrivileges=yes

@@ -203,6 +203,31 @@ qubits.
 Change the numbers in `/etc/frost-llm/frost-llm.conf`, then run `sudo frost-llm apply`.
 `frost-llm status` shows memory used, reserved and maximum.
 
+## Coding model
+
+OpenUltron's coding agent (`ULTRON_CODE_MODEL`) uses `qwen2.5-coder:7b`, kept loaded next to
+`qwen3.5:2b` (the chat brain and fallback). Set up on 2026-12-17 with:
+
+    sudo frost-llm set FROST_LLM_MEM_MAX=11G
+    sudo frost-llm add qwen2.5-coder:7b
+
+On the laptop, in OpenUltron's `.env`: `ULTRON_CODE_MODEL=qwen2.5-coder:7b`.
+
+Measured on the M4 (CPU, 4 performance cores, both models loaded, through the gateway):
+
+| | qwen2.5-coder:7b (Q4_K_M) | qwen3.5:2b (Q8_0) |
+|---|---|---|
+| Generation | 13.5–16 tok/s | 34 tok/s |
+| Memory | 5.55 GiB | 2.93 GiB |
+| Structured output (`format` schema) | valid JSON, 2.3 s | — |
+| 3,022-token streamed reply | 225 s, no gap over 0.1 s | — |
+| `/v1` tool call (`reasoning_effort: none`) | — | correct, 1.5 s (streamed and not) |
+
+Both together use ~8.8 GiB of the 11 GiB cap. On a 16 GB machine that leaves the desktop
+about 5 GiB, so it swaps a little under load. `sudo frost-llm drop qwen2.5-coder:7b` frees
+the memory again (the download stays). The models run on the CPU: this Linux has no Metal,
+and Ollama ships no Vulkan backend for arm64.
+
 ## Command reference
 
 ### `frost-mode` (`man frost-mode`)
@@ -229,6 +254,8 @@ refused. The reason goes to standard error.
 | `frost-llm logs` | Follow the logs of the three services. Requests are logged by key name, never the key. |
 | `sudo frost-llm apply` | Re-read `frost-llm.conf`, regenerate the drop-ins, restart. |
 | `sudo frost-llm pull [model]` | Download a model with the network opened for the download only; bake the context and threads into it. |
+| `sudo frost-llm add MODEL` / `drop MODEL` | Download a second model and keep it loaded next to the main one (`FROST_LLM_EXTRA_MODELS`) / stop keeping it loaded. |
+| `sudo frost-llm set KEY=VALUE…` | Change settings in `frost-llm.conf` and apply. |
 | `sudo frost-llm key add NAME` | New key, printed once. `FROST_LLM_KEY_OUT=file` writes it to a file instead. |
 | `sudo frost-llm key list` / `key revoke NAME` | List key names / delete a key. |
 | `sudo frost-llm gpu on` / `off` | Vulkan backend (experimental) / CPU only. |
@@ -253,9 +280,12 @@ refused. The reason goes to standard error.
 | Key | Default | Meaning |
 |---|---|---|
 | `FROST_LLM_MODEL` | `qwen3.5:2b` | The model loaded at boot and restored after a pause. Download it first with `sudo frost-llm pull NAME`. Match OpenUltron's `OMNIROUTE_LOCAL_FALLBACK`. |
+| `FROST_LLM_EXTRA_MODELS` | empty | More models kept loaded next to `FROST_LLM_MODEL`, space-separated (the coding model: `qwen2.5-coder:7b`). `sudo frost-llm add NAME` downloads and adds one. All of them count against `MEM_MAX`. |
 | `FROST_LLM_MEM_MIN` | `4G` | Reserved memory (cgroup `memory.min`). Also the minimum free memory `frost-mode ai` requires. |
 | `FROST_LLM_MEM_MAX` | `6G` | Hard cap (cgroup `memory.max`). Must be ≥ `MEM_MIN`. |
 | `FROST_LLM_CTX` | `16384` | Context window in tokens, forced on every request. Raise `MEM_MAX` with it. |
+| `FROST_LLM_CACHE_RAM_MB` | `256` | llama.cpp's in-RAM prompt cache per model. Its own default (8 GiB) got the model OOM-killed mid-reply. |
+| `FROST_LLM_CTX_CHECKPOINTS` | `8` | Context checkpoints per slot for hybrid models (qwen3.5); llama.cpp's default is 32. |
 | `FROST_LLM_CPUS` | `auto` | `auto` = performance cores; a list like `6-9`; empty = any core. |
 | `FROST_LLM_THREADS` | `auto` | `auto` = one per selected core, or a number. |
 | `FROST_LLM_GPU` | `cpu` | `cpu` or `vulkan` (experimental; see [CUDA](#about-the-cuda-framework)). |
@@ -460,7 +490,9 @@ In this repository:
   settings, models, keys and the current mode.
 - **Ollama:** re-run `deploy/linux/llm/setup.sh`. It installs the latest release, or the one
   named in `FROST_LLM_OLLAMA_VERSION=vX.Y.Z`, and keeps models and keys.
-- **Another model:** `sudo frost-llm pull qwen3.5:4b`, then set `FROST_LLM_MODEL` (and
+- **A second model kept loaded** (e.g. a coding model): `sudo frost-llm set FROST_LLM_MEM_MAX=11G`,
+  then `sudo frost-llm add qwen2.5-coder:7b`. See [Coding model](#coding-model).
+- **Replace the model:** `sudo frost-llm pull qwen3.5:4b`, then set `FROST_LLM_MODEL` (and
   probably the memory sizes) in `frost-llm.conf`, and run `sudo frost-llm apply`. Set the
   same name in OpenUltron's `OMNIROUTE_LOCAL_FALLBACK`.
 - **Uninstall:** `sudo frost-llm uninstall` keeps models, keys and settings, and
@@ -487,8 +519,10 @@ In this repository:
   `journalctl -u frost-llm -n 50`. `frost-mode ai` restarts it.
 - **Slow first reply after boot.** The model loads in the background at boot
   (`frost-llm-warm.service`). `frost-llm status` shows when it's resident.
-- **Out of memory in the model's logs.** Raise `FROST_LLM_MEM_MAX`, or lower `FROST_LLM_CTX`,
-  then `sudo frost-llm apply`.
+- **Out of memory in the model's logs** (or a client sees `{"error": "model server stopped
+  mid-response"}` at the end of a stream). Raise `FROST_LLM_MEM_MAX`, lower `FROST_LLM_CTX`
+  or `FROST_LLM_CACHE_RAM_MB`, then `sudo frost-llm apply`. The gateway ends a stream whose
+  model server died with that error record instead of cutting the connection.
 
 ## What has been tested
 
@@ -501,7 +535,9 @@ real run is on the mini.
   - authentication, the throttle, and the endpoint policy;
   - request shaping, body limits, chunked uploads and streaming latency;
   - the laptop forwarder;
-  - the paused and starting replies.
+  - the paused and starting replies;
+  - keys never reach the log, and a model server dying mid-stream ends the stream with an
+    error record (NDJSON and SSE).
 - **`frost-llm` and `frost-mode`:** run against a stub systemd and a fake Ollama:
   - `apply` output, keys, and GPU drop-ins;
   - pause/resume, the reboot-proof flag, and refusal when memory is short;

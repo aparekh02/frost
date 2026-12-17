@@ -61,6 +61,12 @@ HOP = {
     "host",
 }
 KEY_PATH = re.compile(r"^/k/([A-Za-z0-9_\-]{16,200})(/.*)?$")
+KEY_ANY = re.compile(r"/k/[^/?#]+")
+
+
+def redact(path):
+    """A request path as it may appear in logs: any /k/<key> segment replaced."""
+    return KEY_ANY.sub("/k/<key>", path or "")
 
 # (method, path) that may pass. Paths are matched without the query string.
 ALLOW_EXACT = {
@@ -299,8 +305,27 @@ class Proxy(BaseHTTPRequestHandler):
             if self.command == "HEAD":
                 return
             # Token streams: pass every piece on as soon as it arrives.
+            ctype = (resp.getheader("Content-Type") or "").lower()
             while True:
-                piece = resp.read1(65536)
+                try:
+                    piece = resp.read1(65536)
+                except (http.client.HTTPException, OSError) as e:
+                    # The model server died mid-response (e.g. killed at its memory cap).
+                    # End the stream with an error record in the stream's own format and a
+                    # proper terminator, so the client sees an error, not a torn connection.
+                    log("upstream failed mid-stream after %dB: %s" % (self.sent, e.__class__.__name__))
+                    self.close_connection = True
+                    if not chunked:
+                        raise
+                    err = json.dumps({"error": "model server stopped mid-response (%s); retry" % e.__class__.__name__})
+                    if "event-stream" in ctype:
+                        piece = ("data: %s\n\n" % err).encode()
+                    elif "ndjson" in ctype:
+                        piece = (err + "\n").encode()
+                    else:
+                        raise
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                    break
                 if not piece:
                     break
                 self.sent += len(piece)
@@ -323,7 +348,7 @@ class Proxy(BaseHTTPRequestHandler):
     def handle_any(self):
         self.status, self.sent, self.who_key = 0, 0, "-"
         t0 = time.monotonic()
-        shown = self.path
+        shown = redact(self.path)  # never log a key, even if routing fails early
         try:
             if not self.cfg["sem"].acquire(timeout=30):
                 return self.reply(503, {"error": "gateway busy"})
@@ -512,23 +537,24 @@ def cmd_warm(a):
     """Load the model into its reserved memory now (and keep it there), with exactly the
     shape the gateway forces, so the first real request does not pay the load or a reload."""
     up = Upstream(a.upstream, timeout=600)
-    body = shape_body(json.dumps({"model": a.model}).encode(), a.ctx, a.threads, keep_alive_arg(a.keep_alive))
     deadline = time.monotonic() + a.wait
-    while True:
-        try:
-            conn = up.connect()
-            conn.request("POST", "/api/generate", body=body, headers={"Content-Type": "application/json"})
-            r = conn.getresponse()
-            out = r.read()
-            conn.close()
-            if r.status == 200:
-                log("model %s loaded" % a.model)
-                return
-            sys.exit("warm-up failed: HTTP %d %s" % (r.status, out[:300].decode(errors="replace")))
-        except (ConnectionRefusedError, OSError) as e:
-            if time.monotonic() > deadline:
-                sys.exit("warm-up failed: model server not reachable (%s)" % e)
-            time.sleep(1)
+    for model in [m for m in re.split(r"[,\s]+", a.model) if m]:
+        body = shape_body(json.dumps({"model": model}).encode(), a.ctx, a.threads, keep_alive_arg(a.keep_alive))
+        while True:
+            try:
+                conn = up.connect()
+                conn.request("POST", "/api/generate", body=body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                out = r.read()
+                conn.close()
+                if r.status == 200:
+                    log("model %s loaded" % model)
+                    break
+                sys.exit("warm-up failed for %s: HTTP %d %s" % (model, r.status, out[:300].decode(errors="replace")))
+            except (ConnectionRefusedError, OSError) as e:
+                if time.monotonic() > deadline:
+                    sys.exit("warm-up failed: model server not reachable (%s)" % e)
+                time.sleep(1)
 
 
 def cmd_newkey(a):
@@ -574,7 +600,7 @@ def main(argv=None):
     c.set_defaults(fn=cmd_client)
     w = sub.add_parser("warm", help="load a model and keep it loaded (run by frost-llm-warm.service)")
     w.add_argument("--upstream", default="http://127.0.0.1:11434", help="Ollama's URL (default %(default)s)")
-    w.add_argument("--model", required=True, help="model to load, e.g. qwen3.5:2b")
+    w.add_argument("--model", required=True, help="model(s) to load, comma-separated, e.g. qwen3.5:2b,qwen2.5-coder:7b")
     w.add_argument("--ctx", type=int, default=0, help="num_ctx to load it with (0 = Ollama's default)")
     w.add_argument("--threads", type=int, default=0, help="num_thread to load it with (0 = Ollama's default)")
     w.add_argument("--keep-alive", default="-1", help="keep_alive (default %(default)s = forever)")

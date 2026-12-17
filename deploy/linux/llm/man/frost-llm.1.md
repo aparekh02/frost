@@ -79,6 +79,17 @@ To hand the model's memory to quantum runs and back, use **frost-mode**(1), whic
     model's defaults, so OpenAI-style */v1* requests load it with the same shape. Refused
     while paused.
 
+**add** *model*
+:   Downloads *model* like **pull**, adds it to **FROST_LLM_EXTRA_MODELS** so it stays
+    loaded next to **FROST_LLM_MODEL**, applies and loads it. Raise **FROST_LLM_MEM_MAX** to
+    hold every model first (for example **set FROST_LLM_MEM_MAX=11G**).
+
+**drop** *model*
+:   Removes *model* from **FROST_LLM_EXTRA_MODELS** and applies. The download is kept.
+
+**set** *KEY*=*value*...
+:   Changes **FROST_LLM_** settings in *frost-llm.conf*, then applies.
+
 **key add** *name*
 :   Creates an API key for a device and prints it once. Only its SHA-256 hash is stored.
     Names may use letters, digits and **_ . @ -**. With **FROST_LLM_KEY_OUT**=*file* set, the

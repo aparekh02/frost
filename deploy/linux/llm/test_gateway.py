@@ -48,6 +48,19 @@ class FakeOllama(BaseHTTPRequestHandler):
     def do_POST(self):
         b = self.body()
         FakeOllama.seen.append(("POST", self.path, dict(self.headers), b))
+        if b"die-midstream" in b:
+            # One token, then the model server dies (no chunk terminator), like an OOM kill.
+            sse = b"sse" in b
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if sse else "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            line = b'data: {"i": 0}\n\n' if sse else b'{"i": 0, "done": false}\n'
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
         # Stream three NDJSON tokens, 0.3 s apart, chunked (like Ollama).
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
@@ -232,6 +245,35 @@ class GatewayTest(unittest.TestCase):
         lines = [json.loads(x) for x in d.splitlines() if x.strip()]
         self.assertEqual([x["i"] for x in lines], [0, 1, 2])
         self.assertTrue(lines[-1]["done"])
+
+    def test_upstream_dying_midstream_ends_with_an_error_record(self):
+        # NDJSON (Ollama native): the stream ends with a parseable {"error": ...} line and a
+        # proper chunked terminator, instead of an "incomplete chunked read".
+        r, d = self.req("POST", "/api/chat", body=b'{"model":"m","x":"die-midstream"}', headers=self.auth())
+        self.assertEqual(r.status, 200)
+        lines = [json.loads(x) for x in d.splitlines() if x.strip()]
+        self.assertEqual(lines[0]["i"], 0)
+        self.assertIn("error", lines[-1])
+        # SSE (OpenAI-compatible): same, as a data: event.
+        r, d = self.req("POST", "/v1/chat/completions", body=b'{"model":"m","x":"die-midstream sse"}', headers=self.auth())
+        events = [json.loads(x[5:]) for x in d.decode().split("\n") if x.startswith("data:")]
+        self.assertIn("error", events[-1])
+
+    def test_keys_never_reach_the_log(self):
+        seen = []
+        orig = gateway.log
+        gateway.log = seen.append
+        try:
+            for path in ("/k/%s/api/tags" % self.key, "/k/%s/api/chat" % ("fk_" + "z" * 40), "/k/%s/api/pull" % self.key):
+                self.req("GET" if path.endswith("tags") else "POST", path, body=b"{}")
+            self.req("POST", "/k/%s/api/chat" % self.key, body=b'{"x":"die-midstream"}')
+        finally:
+            gateway.log = orig
+        self.assertTrue(seen)
+        for m in seen:
+            self.assertNotIn(self.key, m)
+            self.assertNotIn("z" * 40, m)
+        self.assertEqual(gateway.redact("/k/%s/v1/x?y=1" % self.key), "/k/<key>/v1/x?y=1")
 
     # -- client forwarder ------------------------------------------------------------------------
 
