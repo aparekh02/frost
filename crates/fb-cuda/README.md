@@ -109,6 +109,38 @@ Measured off-device (4 x86 cores, CPU engine): 30-qubit GHZ + readouts 16 s; QFT
 inverse QFT 180 s with P(x) = 0.99999+ and |norm−1| = 4·10⁻⁶. The M4's GPU numbers come
 from the on-device test plan below.
 
+### 100,000+ qubits: matrix product states (`fb_cuda::mps`)
+
+The statevector needs 2ⁿ amplitudes. For wide circuits that stay lowly entangled (shallow
+depth, mostly nearest-neighbour), `MpsState` stores one `χ×2×χ` tensor per qubit instead.
+It is the same idea as CUDA-Q's `tensornet-mps`, and runs on all CPU cores.
+
+```rust
+use fb_cuda::mps::{MpsOptions, MpsState};
+let mut q = MpsState::with_options(200_000, MpsOptions { max_bond: 64, ..Default::default() })?;
+q.h(0)?;
+for i in 0..199_999 { q.cx(i, i + 1)?; }          // GHZ, χ = 2
+q.expect_pauli(&[(0, 'Z'), (199_999, 'Z')])?;     // 1.0
+let shots = q.sample(100, 7)?;                    // bit-packed, all 200k qubits
+let st = q.stats()?;                              // max χ, bytes, fidelity estimate
+```
+
+* Same gate set as `QuantumState`, plus `swap`, `rzz` and arbitrary `apply_2q` (4×4).
+  Gates on non-neighbours are routed with SWAPs.
+* Memory ≈ n·χ²·32 B, limited by `memory_budget` (default 80% of available RAM). When
+  the state outgrows it, the engine stops with an error instead of being OOM-killed.
+* Knobs: `max_bond` / `FROST_MPS_MAX_BOND` (64) and `cutoff` / `FROST_MPS_CUTOFF` (1e-12
+  discarded weight).
+* Readouts:
+  * `expect_z`, `prob_one`, `expect_pauli`, `amplitude`, `sample`, `entropy`, `bond_dims`.
+  * `stats().fidelity_estimate` tells you whether truncation has made the run meaningless.
+* Measured on the M4: a 1,000,000-qubit depth-4 random brickwork runs exactly in 0.23 s
+  (519 MiB). A 100,000-qubit depth-8 brickwork runs exactly in 3.8 s. A 100k-qubit Ising
+  quench with 20 Trotter steps takes 2.8 s.
+* `cargo run -p fb-cuda --release --example mps_bench -- {ghz|brick|ising|check} ...`.
+  `check` compares the MPS against the statevector engine on ≤ 26 qubits.
+* Design and limits: ARCHITECTURE.md § "Quantum simulation: statevector and MPS".
+
 ## Neural-network ops (`fb_cuda::nn`)
 
 ```rust

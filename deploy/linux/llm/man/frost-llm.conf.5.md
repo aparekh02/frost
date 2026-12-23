@@ -27,6 +27,26 @@ restarts the model. If the model is paused, the new settings take effect at **fr
     **sudo frost-llm pull** *name*. OpenUltron asks for the model in its
     **OMNIROUTE_LOCAL_FALLBACK**, which should match.
 
+**FROST_LLM_EXTRA_MODELS**="*name* ..." (default empty)
+:   More models kept loaded next to **FROST_LLM_MODEL**, for example the coding model
+    OpenUltron's coding agent asks for (**ULTRON_CODE_MODEL**). Ollama is allowed one loaded
+    model per entry. **sudo frost-llm add** *name* downloads one and adds it here. Every
+    model counts against **FROST_LLM_MEM_MAX**: qwen2.5-coder:7b takes about 5.5 GiB at
+    context 16384, qwen3.5:2b about 3 GiB.
+
+**FROST_LLM_ONDEMAND_MODELS**="*name* ..." (default empty)
+:   Models loaded only when a request asks for one, and unloaded after
+    **FROST_LLM_ONDEMAND_KEEP_ALIVE** idle. The gateway forces that keep_alive on every
+    request for them (native and **/v1**), so no client can pin one in memory. Each still
+    needs room under **FROST_LLM_MEM_MAX** while loaded.
+
+**FROST_LLM_ONDEMAND_KEEP_ALIVE**=*duration* (default **30m**)
+:   Idle time before an on-demand model unloads, such as **30m**, **1h** or **600s**.
+
+**FROST_LLM_KV_CACHE**=**q8_0** | **f16** | **q4_0** (default **q8_0**)
+:   Precision of the context (KV) cache. **q8_0** halves it next to **f16** with negligible
+    quality loss; **q4_0** halves it again at some cost.
+
 **FROST_LLM_MEM_MIN**=*size* (default **4G**)
 :   Memory reserved for the model: cgroup v2 **memory.min**, on both *frostllm.slice* and
     *frost-llm.service*. The kernel does not reclaim this memory from the model, whatever
@@ -43,6 +63,16 @@ restarts the model. If the model is paused, the new settings take effect at **fr
     it into the model for **/v1** requests, so the model never reloads with another size.
     16384 matches OpenUltron's default (**ULTRON_NUM_CTX**). A larger value needs more
     memory; raise **FROST_LLM_MEM_MAX** with it.
+
+**FROST_LLM_CACHE_RAM_MB**=*MiB* (default **256**)
+:   llama.cpp's in-memory prompt cache, per model (**LLAMA_ARG_CACHE_RAM**). llama.cpp's own
+    default is 8192 MiB, more than the cap: it grew qwen3.5:2b from 3.8 GB until it was
+    killed at a 6 GiB cap in the middle of a reply. **0** disables the cache.
+
+**FROST_LLM_CTX_CHECKPOINTS**=*n* (default **8**)
+:   Context checkpoints per slot for hybrid models such as qwen3.5
+    (**LLAMA_ARG_CTX_CHECKPOINTS**, llama.cpp default 32). Fewer use less memory; more let
+    a long conversation resume with less re-processing.
 
 **FROST_LLM_CPUS**=**auto** | *list* | (empty) (default **auto**)
 :   The cores the model runs on. **auto** picks the performance cores (the highest

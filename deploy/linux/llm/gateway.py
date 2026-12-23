@@ -61,6 +61,12 @@ HOP = {
     "host",
 }
 KEY_PATH = re.compile(r"^/k/([A-Za-z0-9_\-]{16,200})(/.*)?$")
+KEY_ANY = re.compile(r"/k/[^/?#]+")
+
+
+def redact(path):
+    """A request path as it may appear in logs: any /k/<key> segment replaced."""
+    return KEY_ANY.sub("/k/<key>", path or "")
 
 # (method, path) that may pass. Paths are matched without the query string.
 ALLOW_EXACT = {
@@ -83,6 +89,31 @@ ALLOW_EXACT = {
 ALLOW_PREFIX = {("GET", "/v1/models/")}
 # Native endpoints whose JSON body gets the reserved shape forced on it.
 SHAPED = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings"}
+# OpenAI-compatible endpoints: only keep_alive is shaped (Ollama honours it in the body).
+OPENAI_SHAPED = {"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"}
+
+
+def model_id(name):
+    """Ollama's canonical name: a bare name means its :latest tag."""
+    name = (name or "").strip()
+    return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+
+def keep_alive_for(cfg, raw):
+    """The keep_alive to force on a request. Resident models get cfg["keep_alive"] (forever:
+    loaded at boot, never unloaded). With a resident list configured, every other model gets
+    cfg["on_demand_keep_alive"]: it loads when asked for and unloads after that long idle,
+    whatever the client sent, so no client can pin a big model in memory."""
+    resident = cfg.get("resident")
+    if not resident:
+        return cfg["keep_alive"]
+    try:
+        model = json.loads(raw.decode("utf-8")).get("model", "")
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        return cfg["keep_alive"]
+    if model_id(model) in resident:
+        return cfg["keep_alive"]
+    return cfg.get("on_demand_keep_alive", "30m")
 
 
 def log(msg):
@@ -171,7 +202,8 @@ def shape_body(raw, ctx, threads, keep_alive):
         opts["num_ctx"] = ctx
     if threads:
         opts["num_thread"] = threads
-    body["options"] = opts
+    if opts:
+        body["options"] = opts
     if keep_alive is not None:
         body["keep_alive"] = keep_alive
     return json.dumps(body, separators=(",", ":")).encode()
@@ -299,8 +331,27 @@ class Proxy(BaseHTTPRequestHandler):
             if self.command == "HEAD":
                 return
             # Token streams: pass every piece on as soon as it arrives.
+            ctype = (resp.getheader("Content-Type") or "").lower()
             while True:
-                piece = resp.read1(65536)
+                try:
+                    piece = resp.read1(65536)
+                except (http.client.HTTPException, OSError) as e:
+                    # The model server died mid-response (e.g. killed at its memory cap).
+                    # End the stream with an error record in the stream's own format and a
+                    # proper terminator, so the client sees an error, not a torn connection.
+                    log("upstream failed mid-stream after %dB: %s" % (self.sent, e.__class__.__name__))
+                    self.close_connection = True
+                    if not chunked:
+                        raise
+                    err = json.dumps({"error": "model server stopped mid-response (%s); retry" % e.__class__.__name__})
+                    if "event-stream" in ctype:
+                        piece = ("data: %s\n\n" % err).encode()
+                    elif "ndjson" in ctype:
+                        piece = (err + "\n").encode()
+                    else:
+                        raise
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                    break
                 if not piece:
                     break
                 self.sent += len(piece)
@@ -323,7 +374,7 @@ class Proxy(BaseHTTPRequestHandler):
     def handle_any(self):
         self.status, self.sent, self.who_key = 0, 0, "-"
         t0 = time.monotonic()
-        shown = self.path
+        shown = redact(self.path)  # never log a key, even if routing fails early
         try:
             if not self.cfg["sem"].acquire(timeout=30):
                 return self.reply(503, {"error": "gateway busy"})
@@ -386,7 +437,9 @@ class ServeHandler(Proxy):
             return shown
         body = self.read_body(cfg["max_body"])
         if self.command == "POST" and path in SHAPED:
-            body = shape_body(body, cfg["ctx"], cfg["threads"], cfg["keep_alive"])
+            body = shape_body(body, cfg["ctx"], cfg["threads"], keep_alive_for(cfg, body))
+        elif self.command == "POST" and path in OPENAI_SHAPED:
+            body = shape_body(body, 0, 0, keep_alive_for(cfg, body))
         self.forward(cfg["upstream"], raw_path, body, {})
         return shown
 
@@ -483,6 +536,8 @@ def cmd_serve(a):
         "ctx": a.ctx,
         "threads": a.threads,
         "keep_alive": keep_alive_arg(a.keep_alive),
+        "resident": {model_id(m) for m in re.split(r"[,\s]+", a.resident or "") if m},
+        "on_demand_keep_alive": keep_alive_arg(a.on_demand_keep_alive),
         "max_body": a.max_body_mb << 20,
         "max_conns": a.max_conns,
         "trust_forwarded": host in ("127.0.0.1", "::1", "localhost"),
@@ -490,7 +545,9 @@ def cmd_serve(a):
         "state_file": a.state_file,
     }
     srv = make_server(ServeHandler, (host, port), cfg)
-    log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s" % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"]))
+    log("serving %s -> %s with %d key(s); ctx=%s threads=%s keep_alive=%s resident=%s on-demand keep_alive=%s"
+        % (a.listen, a.upstream, len(keys), a.ctx, a.threads, cfg["keep_alive"], ",".join(sorted(cfg["resident"])) or "all",
+           cfg["on_demand_keep_alive"]))
     sd_notify("READY=1\nSTATUS=serving %s with %d key(s)" % (a.listen, len(keys)))
     srv.serve_forever()
 
@@ -512,23 +569,24 @@ def cmd_warm(a):
     """Load the model into its reserved memory now (and keep it there), with exactly the
     shape the gateway forces, so the first real request does not pay the load or a reload."""
     up = Upstream(a.upstream, timeout=600)
-    body = shape_body(json.dumps({"model": a.model}).encode(), a.ctx, a.threads, keep_alive_arg(a.keep_alive))
     deadline = time.monotonic() + a.wait
-    while True:
-        try:
-            conn = up.connect()
-            conn.request("POST", "/api/generate", body=body, headers={"Content-Type": "application/json"})
-            r = conn.getresponse()
-            out = r.read()
-            conn.close()
-            if r.status == 200:
-                log("model %s loaded" % a.model)
-                return
-            sys.exit("warm-up failed: HTTP %d %s" % (r.status, out[:300].decode(errors="replace")))
-        except (ConnectionRefusedError, OSError) as e:
-            if time.monotonic() > deadline:
-                sys.exit("warm-up failed: model server not reachable (%s)" % e)
-            time.sleep(1)
+    for model in [m for m in re.split(r"[,\s]+", a.model) if m]:
+        body = shape_body(json.dumps({"model": model}).encode(), a.ctx, a.threads, keep_alive_arg(a.keep_alive))
+        while True:
+            try:
+                conn = up.connect()
+                conn.request("POST", "/api/generate", body=body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                out = r.read()
+                conn.close()
+                if r.status == 200:
+                    log("model %s loaded" % model)
+                    break
+                sys.exit("warm-up failed for %s: HTTP %d %s" % (model, r.status, out[:300].decode(errors="replace")))
+            except (ConnectionRefusedError, OSError) as e:
+                if time.monotonic() > deadline:
+                    sys.exit("warm-up failed: model server not reachable (%s)" % e)
+                time.sleep(1)
 
 
 def cmd_newkey(a):
@@ -559,6 +617,9 @@ def main(argv=None):
     s.add_argument("--ctx", type=int, default=0, help="force options.num_ctx on native requests (0 = leave as sent)")
     s.add_argument("--threads", type=int, default=0, help="force options.num_thread on native requests (0 = leave as sent)")
     s.add_argument("--keep-alive", default="-1", help="force keep_alive (-1 = stay loaded; 'client' = leave as sent)")
+    s.add_argument("--resident", default="", help="comma-separated models that get --keep-alive; others get "
+                   "--on-demand-keep-alive (default: every model gets --keep-alive)")
+    s.add_argument("--on-demand-keep-alive", default="30m", help="keep_alive forced on non-resident models (default %(default)s)")
     s.add_argument("--max-body-mb", type=int, default=64, help="largest request body in MiB (default %(default)s)")
     s.add_argument("--max-conns", type=int, default=32, help="concurrent requests before 503 (default %(default)s)")
     s.add_argument("--allow-non-local", action="store_true", help="allow a non-localhost --listen (use tailscale serve instead)")
@@ -574,7 +635,7 @@ def main(argv=None):
     c.set_defaults(fn=cmd_client)
     w = sub.add_parser("warm", help="load a model and keep it loaded (run by frost-llm-warm.service)")
     w.add_argument("--upstream", default="http://127.0.0.1:11434", help="Ollama's URL (default %(default)s)")
-    w.add_argument("--model", required=True, help="model to load, e.g. qwen3.5:2b")
+    w.add_argument("--model", required=True, help="model(s) to load, comma-separated, e.g. qwen3.5:2b,qwen2.5-coder:7b")
     w.add_argument("--ctx", type=int, default=0, help="num_ctx to load it with (0 = Ollama's default)")
     w.add_argument("--threads", type=int, default=0, help="num_thread to load it with (0 = Ollama's default)")
     w.add_argument("--keep-alive", default="-1", help="keep_alive (default %(default)s = forever)")

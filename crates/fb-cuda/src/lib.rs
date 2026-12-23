@@ -40,6 +40,8 @@
 //! * [`quantum`] simulates up to **30 qubits** (an 8 GiB statevector) on a 16 GB machine:
 //!   chunked unified-memory storage, f64 gate fusion, tiled multi-gate passes on the GPU
 //!   (or all CPU cores), and streaming f64 readouts. Design in [`qsim`].
+//! * [`mps`] simulates **100,000+ qubits** of lowly entangled circuits as a matrix
+//!   product state (the `tensornet-mps` approach) on all CPU cores.
 //! * [`nn`] provides the neural-network building blocks (fused GEMM + bias + activation,
 //!   softmax, layer/RMS norm, attention) on the GPU stream with CPU fallbacks.
 
@@ -47,6 +49,7 @@ pub mod accel;
 pub mod driver;
 pub mod gemm;
 pub mod neon;
+pub mod mps;
 pub mod nn;
 pub mod qsim;
 pub mod quantum;

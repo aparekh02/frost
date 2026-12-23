@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fb-core", "crates/fb-gpu", "crates/fb-cuda", "crates/fb-capsule", "crates/fb-client", "crates/frostd", "crates/workloads"]
+members = ["crates/fb-core", "crates/fb-gpu", "crates/fb-cuda", "crates/fb-capsule", "crates/fb-client", "crates/frostd", "crates/workloads", "crates/vulcan-q"]
 
 [workspace.package]
 version = "0.1.0"
