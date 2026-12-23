@@ -64,7 +64,7 @@ provide natively, and puts one trusted process, `frostd`, in charge of the GPU.
 |--------------|------|
 | `fb-core`    | ABI (arena header, `Job`, `Completion`), SPSC rings in shared memory, arenas, manifest, wire protocol (`proto.rs`: control/sched messages, raw-socket kinds), scheduling (RT, QoS/affinity, rusage, the Linux RTTIME watchdog), `os_sync_wait_on_address` / futex doorbells |
 | `fb-gpu`     | GPU plane. `metal.rs` (macOS) and `vulkan.rs` (Linux): device, per-capsule queues, kernel registry (built-in MSL/GLSL + custom), zero-copy arena wrap, validated batch encoding, job splitting, completion detection, and the **hardware render pipeline** (vertex+fragment) for the graphics plane |
-| `fb-cuda`    | CUDA-compatible runtime: CUDA Driver/Runtime C ABI (`libfb_cuda.dylib`/`.so`), CUDA-C→MSL (macOS) or CUDA-C→GLSL (Linux) translation, stream-recorded launches, SGEMM engines (GPU kernel + Accelerate/AMX on macOS, NEON on Linux), and a CUDA-Q-style statevector simulator. Not NVIDIA CUDA — a compatibility layer. See `crates/fb-cuda/README.md` |
+| `fb-cuda`    | CUDA-compatible runtime: CUDA Driver/Runtime C ABI (`libfb_cuda.dylib`/`.so`), CUDA-C→MSL (macOS) or CUDA-C→GLSL (Linux) translation, stream-recorded launches, SGEMM engines (GPU kernel + Accelerate/AMX on macOS, NEON on Linux), CUDA-Q-style quantum simulators (a dense statevector up to 30 qubits, and a matrix-product-state engine for 100k+ lowly entangled qubits). Not NVIDIA CUDA — a compatibility layer. See `crates/fb-cuda/README.md` |
 | `fb-capsule` | Sandbox generation and process spawning: Seatbelt (`macos.rs`) or namespaces + Landlock + seccomp (`linux.rs`) |
 | `fb-client`  | What a workload links: connect from inherited fds, bump-allocate GPU memory, submit/wait |
 | `frostd`     | Supervisor + broker: `run`, `serve`, `ctl`, `info`, `profile`, `bench-direct` |
@@ -555,6 +555,91 @@ Other kernels get `BadArgs`.
   GPU launches are flushed before a CPU GEMM so ordering is preserved.
   `set_gemm_backend(Gpu | Cpu | Auto)` overrides.
 
+### Quantum simulation: statevector and MPS
+
+`fb-cuda` has two quantum engines, the two ends of the usual CUDA-Q backend list:
+
+| | `quantum::QuantumState` (≈ CUDA-Q `nvidia`) | `mps::MpsState` (≈ CUDA-Q `tensornet-mps`) |
+|---|---|---|
+| Stores | all 2ⁿ amplitudes (f32) | one tensor `χl×2×χr` per qubit (complex f64) plus Schmidt values per bond |
+| Qubits | ≤ 30 (8 GiB) | memory ≈ n·χ²·32 B: 1M qubits at χ 4 = 0.5 GiB; 100k at χ 16 = 0.8 GiB; 50k at χ 32 = 1.6 GiB |
+| Entanglement | any | bounded by χ (`max_bond`, default 64); exact while the circuit stays under it |
+| Runs on | GPU (Vulkan / Metal) or CPU | CPU, all cores |
+
+**When to use the MPS engine.** Use it for wide circuits with mostly nearest-neighbour
+gates, shallow depth or low entanglement: GHZ/cluster-state prep, Trotterized 1-D spin
+chains, shallow QAOA on a line, error-correction toy circuits. A brickwork of depth `d`
+built from CX-type gates needs χ ≤ 2^⌈d/2⌉ exactly. Volume-law circuits (deep random 2-D
+circuits) are not representable at any feasible χ. `stats().fidelity_estimate` says when a
+run has been truncated past usefulness.
+
+**How it works** (`crates/fb-cuda/src/mps.rs`):
+
+* **Gauge.** Right-canonical Vidal/Hastings form: `B[i] = Γ[i]Λ[i]`, with `Λ[k]` on each
+  bond.
+* **Gates.**
+  * One-qubit gates are multiplied into a per-qubit pending matrix as they are queued.
+  * Two-qubit gates on neighbours absorb those pending matrices, so a dressed CX costs one
+    update. The update is Hastings': `C = U·B[i]B[i+1]`, then SVD of `Λ[i-1]C = XSY`, then
+    `B[i+1] = Y`, `B[i] = CY†/‖S‖`, `Λ[i] = S/‖S‖`. It never divides by a singular value.
+  * Gates on non-neighbours are routed with SWAP chains and moved back.
+* **Truncation.** Each update keeps singular values until the discarded weight is at most
+  `cutoff` (1e-12, relative), and at most `max_bond` of them. Values below 1e-11·σmax are
+  numerical zeros and are always dropped: their singular vectors are not accurately
+  orthogonal, and keeping them breaks the gauge (found by the dense cross-check test).
+* **Parallel moments.** Queued updates are layered ASAP into moments of qubit-disjoint
+  gates. Each moment runs across `FROST_CPU_THREADS` workers with no locking: update
+  `(q, q+1)` writes `B[q]`, `B[q+1]`, `Λ[q]` and reads only `Λ[q-1]`, which nothing else in
+  the moment writes. Small moments run inline, so long dependent chains such as a GHZ
+  ladder pay no thread overhead.
+* **SVD.** One-sided complex Jacobi in f64, with no dependencies. It runs on the narrower
+  side and returns only `S` and `Vh`. Fine for χ ≤ 32; it is the bottleneck at χ = 64.
+* **Memory safety valve.** The queue runs itself every 2¹⁸ updates (~70 MB of queued
+  matrices). This took a 1M-qubit, 17M-gate build from 5.2 GB RSS down to 1.1 GB. Moments
+  run in slices whose worst-case growth is ≤ 5% of `memory_budget` (default 80% of
+  `MemAvailable`). When the real size passes the budget, the engine stops with an error
+  naming χ and the budget, instead of being OOM-killed.
+* **Readouts.**
+  * After any truncation, `canonicalize()` runs once (a left isometry sweep, then a right
+    SVD sweep, `O(nχ³)`, sequential) to restore the exact gauge.
+  * Then `expect_z`/`prob_one` cost `O(χ²)`, `expect_pauli` costs `O(span·χ³)` for any
+    Pauli string, `amplitude` costs `O(nχ²)`, `entropy(k)` reads the Schmidt values
+    directly, and `sample` costs `O(nχ²)` per shot, with shots in parallel and bits packed.
+
+**Why the MPS engine is CPU-only.** At χ ≤ 32 each update is a ≤ 64×64 SVD lasting a few to
+a few hundred microseconds. One trip through the Vulkan plane costs 58 µs on the M4, and
+more on a discrete card over PCIe, and Jacobi/QR SVDs map poorly onto compute shaders.
+GPU tensor-network libraries (cuTensorNet) pay off at χ in the hundreds to thousands. That
+is the highly entangled regime, which a 16 GB machine cannot hold for 100k qubits anyway
+(χ = 256 would take 100k × 256² × 32 B ≈ 210 GB).
+
+**On NVIDIA.**
+* The GPU plane is plain Vulkan through `ash`. It uses no vendor extensions in its
+  required path, so it should run on NVIDIA's Vulkan driver.
+* It has only been run on the M4 (Gravity Mesa). The Gravity workarounds (late fences, Y
+  flip, render serialisation) are probes or toggles, not assumptions.
+* The MPS engine uses no GPU at all, so it behaves the same on any Linux or macOS box with
+  or without an NVIDIA card.
+
+**Measured** (M4, 10 cores, `cargo run -p fb-cuda --release --example mps_bench`):
+
+| Circuit | Qubits | χ | Evolve | Tensors | Notes |
+|---|---|---|---|---|---|
+| GHZ (H + CX ladder) | 500,000 | 2 | 0.15 s | 69 MiB | ⟨Z₀Z₄₉₉₉₉₉⟩ = 1; 100 full shots 0.15 s |
+| random dressed-CX brickwork, depth 4 | 1,000,000 | 4 | 0.23 s (+1.4 s queueing 17M gates) | 519 MiB | exact; 100 shots 1.05 s; 1.07 GB RSS |
+| same, depth 4 | 100,000 | 4 | 0.17 s | 52 MiB | exact |
+| same, depth 8 | 100,000 | 16 | 3.8 s | 793 MiB | exact (discarded 1e-11) |
+| transverse-field Ising quench, 20 Trotter steps | 100,000 | 7 | 2.8 s | 114 MiB | 4M gates; discarded 3.5e-7 total |
+| brickwork depth 12, max_bond 32 | 50,000 | 32 | 22 s (+30 s canonicalize) | 1.6 GiB | needs χ 64; fidelity estimate ≈ 0, correctly reported |
+| brickwork depth 12, max_bond 64 | 50,000 | 64 | — | > 4.9 GiB budget | stopped by the memory valve (~6.4 GiB needed) |
+
+Correctness:
+* Unit tests compare amplitudes and ⟨Zᵢ⟩ against a dense f64 reference on 5–10 qubits,
+  with random non-neighbour gates, to 1e-10. They check Pauli strings, GHZ on 200k qubits,
+  truncation bookkeeping, and gauge restoration.
+* `mps_bench check 22 6` and `check 20 10` match the GPU statevector engine to 1.7e-7 (the
+  statevector runs in f32).
+
 ### Running AI models
 
 What the measurements say about placing an inference workload (`workloads/src/bin/cuda-ai.rs`
@@ -638,7 +723,9 @@ Every resource a capsule can consume has a declared cap and an enforcing mechani
 | `FROST_CUDA_STREAM` | 1 | `0` = one submit per launch (no recording) |
 | `FROST_GEMM_CPU_MAX_FLOP` | 3e8 | `Auto` GEMM CPU/GPU crossover |
 | `FROST_GEMM_TM` | auto | force GPU GEMM micro-tile 4 or 8 |
-| `FROST_CPU_THREADS` | all cores | NEON GEMM pool size |
+| `FROST_CPU_THREADS` | all cores | NEON GEMM pool size; MPS and CPU statevector workers |
+| `FROST_MPS_MAX_BOND` | 64 | MPS bond-dimension cap |
+| `FROST_MPS_CUTOFF` | 1e-12 | MPS discarded-weight tolerance per truncation (relative) |
 | `FROST_RAW_FDS` | set by frostd | `name=fd,…` of brokered raw sockets (read-only for capsules) |
 
 **frostd commands:** `run [--json] [--quiet] [--isolate] [--keepwarm-us N] caps…`, `serve`,
@@ -664,9 +751,10 @@ Every resource a capsule can consume has a declared cap and an enforcing mechani
 | `gpu-selftest` render stage | fail (blank/flipped) | **ok** (Y calibrated) |
 | `gravity` 854×480, 16 balls, depth 1 / 4 | ~1,600 / 2,000 fps | **~5,000 / ~4,800 fps** |
 | Loopback UDP busy-poll RTT | — | 3.25 µs p50, 3.5 µs p99 |
+| Widest quantum circuit | 30 qubits (statevector) | **1,000,000 qubits** (MPS, depth-4 brickwork, exact); 100k at depth 8 exact in 3.8 s |
 
 All suites pass on the host (`--test-threads=1`): fb-core 8, fb-capsule 3, fb-gpu 8,
-fb-cuda 30 (lib 4, classical 6, gemm 8, quantum 9, abi 2, sample 1), workloads e2e 17.
+fb-cuda 35 (lib 9 incl. 5 MPS, classical 6, gemm 8, quantum 9, abi 2, sample 1), workloads e2e 17.
 
 ### Root causes found while making this work
 

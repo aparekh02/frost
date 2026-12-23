@@ -298,7 +298,7 @@ pub fn threads() -> usize {
 
 /// Run `f(item)` for `item in 0..items`, dynamically load-balanced over `threads` workers
 /// (items are claimed in batches of `grain`). Single-threaded when there is little work.
-fn par_for(items: usize, grain: usize, threads: usize, f: impl Fn(usize) + Sync) {
+pub(crate) fn par_for(items: usize, grain: usize, threads: usize, f: impl Fn(usize) + Sync) {
     let grain = grain.max(1);
     if threads <= 1 || items <= grain {
         (0..items).for_each(f);
@@ -711,12 +711,18 @@ impl CpuEngine {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SendPtr<T>(*mut T);
+pub(crate) struct SendPtr<T>(pub(crate) *mut T);
+// Manual impls: derive would demand T: Copy.
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
 unsafe impl<T> Send for SendPtr<T> {}
 unsafe impl<T> Sync for SendPtr<T> {}
 impl<T> SendPtr<T> {
-    fn get(self) -> *mut T {
+    pub(crate) fn get(self) -> *mut T {
         self.0
     }
 }
