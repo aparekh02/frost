@@ -64,7 +64,7 @@
 //! measured rather than assumed.
 
 use crate::amp::{AmpId, AmpTable, AMP_ONE, AMP_ZERO};
-use std::collections::HashMap;
+use crate::fx::{FxHashMap as HashMap, FxHashSet};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -255,7 +255,7 @@ impl NodeStore {
     pub fn new() -> NodeStore {
         NodeStore {
             segs: Vec::new(),
-            unique: HashMap::new(),
+            unique: HashMap::default(),
             amps: AmpTable::new(),
             next: 0,
             ram_budget: usize::MAX,
@@ -579,7 +579,7 @@ impl NodeStore {
 
         let mut fresh = NodeStore {
             segs: Vec::new(),
-            unique: HashMap::with_capacity(self.unique.len() / 2 + 16),
+            unique: HashMap::with_capacity_and_hasher(self.unique.len() / 2 + 16, Default::default()),
             amps: std::mem::replace(&mut self.amps, AmpTable::new()),
             next: 0,
             ram_budget: self.ram_budget,
@@ -598,7 +598,7 @@ impl NodeStore {
             b.bits.iter_mut().for_each(|w| *w = 0);
         }
 
-        let mut map: HashMap<NodeId, Edge> = HashMap::new();
+        let mut map: HashMap<NodeId, Edge> = HashMap::default();
         for r in roots.iter_mut() {
             *r = Self::copy_into(self, &mut fresh, &mut map, *r);
         }
@@ -683,7 +683,7 @@ impl NodeStore {
     /// Count the distinct nodes reachable from `e` — the true size of one diagram, as
     /// opposed to the arena's allocation high-water mark.
     pub fn count_nodes(&mut self, e: Edge) -> usize {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![e.node];
         while let Some(id) = stack.pop() {
             if id == TERMINAL || !seen.insert(id) {

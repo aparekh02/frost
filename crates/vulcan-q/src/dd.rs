@@ -55,7 +55,7 @@
 
 use crate::amp::{Amp, AmpId, AMP_ONE, AMP_ZERO};
 use crate::store::{Edge, NodeStore, StoreStats, TERMINAL};
-use std::collections::HashMap;
+use crate::fx::FxHashMap as HashMap;
 
 /// Counters for one simulation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,13 +131,13 @@ impl DdState {
             root: Edge::ONE,
             n,
             level_of,
-            add_cache: HashMap::new(),
-            one_cache: HashMap::new(),
-            perm_cache: HashMap::new(),
-            phase_cache: HashMap::new(),
-            inner_cache: HashMap::new(),
-            weight_cache: HashMap::new(),
-            gate_tags: HashMap::new(),
+            add_cache: HashMap::default(),
+            one_cache: HashMap::default(),
+            perm_cache: HashMap::default(),
+            phase_cache: HashMap::default(),
+            inner_cache: HashMap::default(),
+            weight_cache: HashMap::default(),
+            gate_tags: HashMap::default(),
             next_tag: 0,
             gc_threshold: 1 << 22,
             cache_cap: 1 << 21,

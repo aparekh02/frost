@@ -555,11 +555,12 @@ Other kernels get `BadArgs`.
   GPU launches are flushed before a CPU GEMM so ordering is preserved.
   `set_gemm_backend(Gpu | Cpu | Auto)` overrides.
 
-### Quantum simulation: statevector, MPS and decision diagrams
+### Quantum simulation: statevector, MPS, decision diagrams and bitslicing
 
-There are three quantum engines. The first two are in `fb-cuda` and are the two ends of the
-usual CUDA-Q backend list; the third is the separate `vulcan-q` crate and covers the gap
-between them.
+There are four quantum engines. The first two are in `fb-cuda` and are the two ends of the
+usual CUDA-Q backend list; the other two are in the separate `vulcan-q` crate and cover the
+gap between them from opposite directions — one fully general and exact, one restricted to
+the permutation fragment and vastly faster on it.
 
 | | `quantum::QuantumState` (≈ CUDA-Q `nvidia`) | `mps::MpsState` (≈ CUDA-Q `tensornet-mps`) | `vulcan_q::DdState` |
 |---|---|---|---|
@@ -570,16 +571,39 @@ between them.
 | Arithmetic | f32 | f64, truncated at `cutoff` | **exact** (`Z[ζ₈][1/√2]`) |
 | Runs on | GPU (Vulkan / Metal) or CPU | CPU, all cores | CPU; node store spills to SSD |
 
+A fifth column does not fit the table, so: `vulcan_q::perm` stores the state as a
+transposed bit-matrix — one bit-row per qubit, one bit-column per branch — which is valid
+**only** while the circuit is a pure permutation of basis states under a Hadamard layer
+(no phases, no interference, no diffusion). On that fragment `X`, `CX` and `CCX` are single
+word operations advancing 64 branches at a time, the whole circuit runs on a cache-resident
+tile of branches, and output can be reduced per tile so nothing grows with `m`.
+
 **When to use `vulcan-q`.** Wide *structured* circuits with long-range gates, where the MPS
 chain geometry is the bottleneck rather than the entanglement: reversible arithmetic,
 hash-function oracles, Clifford-heavy circuits, anything with a few free bits driving a
 large determined register. On the reversible double-SHA-256 Bitcoin header oracle (2,593
 qubits, 601,076 gates, mean operand span 941) the MPS engine paid a measured **184.6
 routing SWAPs per gate** — 109,780,879 in total, a **337× penalty**. A decision diagram
-pays none. See `crates/vulcan-q/README.md`.
+pays none.
 
-It is not a way around the exponential: simulating `2^m` superposed branches costs at least
-`2^m` work, which is the same statement as `χ ≤ 2^m` for an MPS.
+**But measure before choosing it.** On that same oracle the decision diagram took 125.77 s
+at `m = 0` and 1,670.15 s at `m = 4`, against the MPS engine's 833 s — so at `m = 4` it is
+almost exactly **2× slower than the engine it avoids the routing penalty of**. It trades
+MPS's SWAPs for an `O(depth)` root-to-level rebuild per gate, and on a 2,593-level diagram
+that is the larger cost. Use the DD when you need exact amplitudes, phases or interference
+on a wide circuit; that is what it is genuinely good for.
+
+**When to use `vulcan_q::perm`.** Whenever the circuit is a reversible classical function
+under a Hadamard layer — which covers every oracle, including this one. Measured on the
+same gate file: 0.0023 s at `m = 0`, 4.27 s at `m = 24` (16.8 M branches), saturating at
+**5.5 × 10¹¹ Toffoli applications per second** and 3.93 × 10⁶ full oracle evaluations per
+second, within 4× of the machine's native hardware-SHA rate of 15.22 MH/s. See
+`crates/vulcan-q/README.md`.
+
+None of these is a way around the exponential: simulating `2^m` superposed branches costs
+at least `2^m` work, which is the same statement as `χ ≤ 2^m` for an MPS. The bitslice
+engine buys a large constant, never the square-root speedup Grover describes — it makes
+classical oracle calls.
 
 **When to use the MPS engine.** Use it for wide circuits with mostly nearest-neighbour
 gates, shallow depth or low entanglement: GHZ/cluster-state prep, Trotterized 1-D spin

@@ -253,22 +253,62 @@ fn main() {
             println!("branches       {} (expected {})", states.len(), 1usize << m);
             assert_eq!(states.len(), 1usize << m, "a permutation oracle must preserve the branch count");
 
-            let mut digests = HashSet::new();
-            let mut zero_branch: Option<String> = None;
-            for (bits, _amp) in &states {
-                let hex = digest_hex(bits, &circ.digest);
-                if search.iter().all(|&q| !bits[q]) {
-                    zero_branch = Some(hex.clone());
+            // Every branch is checked against an independent classical evaluation of the
+            // same circuit, as an unordered *set* of digests.
+            //
+            // Two earlier versions of this check were wrong, both for the same underlying
+            // reason: the nonce register is not preserved by the circuit. It is reused as
+            // working space, so a branch's final nonce bits are neither its input nonce
+            // nor unique to it — at m = 2, branches 0 and 1 both end with nonce bits `11`.
+            // So there is no usable key. Checking "the branch whose search qubits end at
+            // zero" picks an arbitrary branch, and keying a map on the final nonce value
+            // silently drops colliding branches. Comparing sets needs no key and is the
+            // strongest statement available: the diagram's branches are exactly the
+            // classical images of the 2^m inputs.
+            let pc = vulcan_q::perm::PermCircuit {
+                n,
+                ops: circ
+                    .ops
+                    .iter()
+                    .map(|o| match *o {
+                        Op::X(a) => vulcan_q::perm::Op::X(a),
+                        Op::Cx(a, b) => vulcan_q::perm::Op::Cx(a, b),
+                        Op::Ccx(a, b, c) => vulcan_q::perm::Op::Ccx(a, b, c),
+                    })
+                    .collect(),
+            };
+            let mut reference: HashSet<String> = HashSet::new();
+            for i in 0..(1u64 << m) {
+                let mut init = vulcan_q::FxHashMap::default();
+                for (j, &q) in search.iter().enumerate() {
+                    init.insert(q as u32, (i >> j) & 1 == 1);
                 }
-                digests.insert(hex);
+                let reg = vulcan_q::perm::classical(&pc, &init);
+                reference.insert(digest_hex(&reg, &circ.digest));
             }
+
+            let digests: HashSet<String> =
+                states.iter().map(|(bits, _)| digest_hex(bits, &circ.digest)).collect();
             println!("distinct       {} digests", digests.len());
             assert_eq!(digests.len(), states.len(), "the oracle must be injective on the search bits");
+            assert_eq!(
+                reference.len(),
+                digests.len(),
+                "the classical reference is not injective on the search bits"
+            );
+            assert_eq!(
+                digests, reference,
+                "the diagram's branches are not the classical images of the 2^m inputs"
+            );
+            println!("cross-check    all {} branches match an independent classical evaluation",
+                     states.len());
 
-            let got = zero_branch.expect("the all-zero branch must exist");
-            println!("genesis digest {got}");
-            println!("expected       {GENESIS_DIGEST}");
-            assert_eq!(got, GENESIS_DIGEST, "the simulated digest is not the genesis block hash");
+            assert!(
+                digests.contains(GENESIS_DIGEST),
+                "the genesis digest is not among the {} simulated branches",
+                digests.len()
+            );
+            println!("genesis digest {GENESIS_DIGEST} — found among the branches");
             println!("\nPASS: {} gates on {} qubits, {} branches, digest matches the Bitcoin genesis block.",
                      total, n, states.len());
         }

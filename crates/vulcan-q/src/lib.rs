@@ -87,15 +87,43 @@
 
 pub mod amp;
 pub mod dd;
+pub mod fx;
+pub mod perm;
 pub mod store;
 
 pub use amp::{Amp, AmpId, AmpTable};
 pub use dd::{DdState, DdStats};
+pub use fx::{FxHashMap, FxHashSet};
+pub use perm::{Op, Output, PermCircuit, PermOptions, PermReport};
 pub use store::{Edge, Node, NodeId, NodeStore, StoreStats};
 
 /// Read a byte budget from an environment variable, falling back to a default.
+///
+/// Accepts a bare byte count or a `K`/`M`/`G`/`T` suffix (binary, case-insensitive, with
+/// an optional trailing `B`): `64M`, `2g`, `1TiB`, `8192`. A value that does not parse
+/// falls back to `default` — silently, which is why the suffixes are supported rather
+/// than left to fail: `VULCAN_Q_RAM_BUDGET=64M` previously parsed as nothing and ran with
+/// the full default budget, which looks identical to the setting having been applied.
+pub fn parse_bytes(v: &str) -> Option<usize> {
+    let v = v.trim();
+    let digits = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let suffix = v[digits.len()..].trim().to_ascii_lowercase();
+    let n: usize = digits.trim().parse().ok()?;
+    let scale: usize = match suffix.trim_end_matches('b') {
+        "" => 1,
+        "k" | "ki" => 1 << 10,
+        "m" | "mi" => 1 << 20,
+        "g" | "gi" => 1 << 30,
+        "t" | "ti" => 1usize << 40,
+        _ => return None,
+    };
+    n.checked_mul(scale)
+}
+
+/// Read a byte budget from an environment variable, falling back to a default.
+/// See [`parse_bytes`] for the accepted forms.
 pub fn env_bytes(key: &str, default: usize) -> usize {
-    std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    std::env::var(key).ok().and_then(|v| parse_bytes(&v)).unwrap_or(default)
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes, if it can be read.
@@ -114,4 +142,27 @@ pub fn mem_available() -> Option<usize> {
 /// for the unique table, the amplitude table and the memo caches, which stay resident.
 pub fn default_ram_budget() -> usize {
     env_bytes("VULCAN_Q_RAM_BUDGET", mem_available().map(|m| m * 6 / 10).unwrap_or(1 << 30))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bytes;
+
+    #[test]
+    fn byte_budgets_accept_the_usual_suffixes() {
+        assert_eq!(parse_bytes("8192"), Some(8192));
+        assert_eq!(parse_bytes(" 64M "), Some(64 << 20));
+        assert_eq!(parse_bytes("64m"), Some(64 << 20));
+        assert_eq!(parse_bytes("64MB"), Some(64 << 20));
+        assert_eq!(parse_bytes("64MiB"), Some(64 << 20));
+        assert_eq!(parse_bytes("2g"), Some(2 << 30));
+        assert_eq!(parse_bytes("1K"), Some(1024));
+        assert_eq!(parse_bytes("1T"), Some(1usize << 40));
+        // Junk must be rejected rather than silently read as a number, because the caller
+        // falls back to a large default and the mistake is otherwise invisible.
+        assert_eq!(parse_bytes("lots"), None);
+        assert_eq!(parse_bytes("64X"), None);
+        assert_eq!(parse_bytes(""), None);
+        assert_eq!(parse_bytes("-5"), None);
+    }
 }

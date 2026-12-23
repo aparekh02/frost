@@ -58,7 +58,7 @@
 //! confidently wrong numbers. Simulating a full-depth Grover run is not what this backend
 //! is for; verifying the oracle inside one is.
 
-use std::collections::HashMap;
+use crate::fx::FxHashMap as HashMap;
 
 /// An exact amplitude `(a + b·ω + c·ω² + d·ω³) / (√2)^k`, with `ω = e^{iπ/4}`.
 ///
@@ -353,8 +353,8 @@ impl AmpTable {
     pub fn new() -> AmpTable {
         let mut t = AmpTable {
             vals: Vec::with_capacity(1024),
-            index: HashMap::with_capacity(1024),
-            mul_cache: HashMap::new(),
+            index: HashMap::with_capacity_and_hasher(1024, Default::default()),
+            mul_cache: HashMap::default(),
         };
         let z = t.intern(Amp::ZERO);
         let o = t.intern(Amp::ONE);
