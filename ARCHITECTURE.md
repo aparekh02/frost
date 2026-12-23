@@ -555,16 +555,31 @@ Other kernels get `BadArgs`.
   GPU launches are flushed before a CPU GEMM so ordering is preserved.
   `set_gemm_backend(Gpu | Cpu | Auto)` overrides.
 
-### Quantum simulation: statevector and MPS
+### Quantum simulation: statevector, MPS and decision diagrams
 
-`fb-cuda` has two quantum engines, the two ends of the usual CUDA-Q backend list:
+There are three quantum engines. The first two are in `fb-cuda` and are the two ends of the
+usual CUDA-Q backend list; the third is the separate `vulcan-q` crate and covers the gap
+between them.
 
-| | `quantum::QuantumState` (≈ CUDA-Q `nvidia`) | `mps::MpsState` (≈ CUDA-Q `tensornet-mps`) |
-|---|---|---|
-| Stores | all 2ⁿ amplitudes (f32) | one tensor `χl×2×χr` per qubit (complex f64) plus Schmidt values per bond |
-| Qubits | ≤ 30 (8 GiB) | memory ≈ n·χ²·32 B: 1M qubits at χ 4 = 0.5 GiB; 100k at χ 16 = 0.8 GiB; 50k at χ 32 = 1.6 GiB |
-| Entanglement | any | bounded by χ (`max_bond`, default 64); exact while the circuit stays under it |
-| Runs on | GPU (Vulkan / Metal) or CPU | CPU, all cores |
+| | `quantum::QuantumState` (≈ CUDA-Q `nvidia`) | `mps::MpsState` (≈ CUDA-Q `tensornet-mps`) | `vulcan_q::DdState` |
+|---|---|---|---|
+| Stores | all 2ⁿ amplitudes (f32) | one tensor `χl×2×χr` per qubit (complex f64) plus Schmidt values per bond | a weighted DAG over qubit levels, 20 B per node |
+| Qubits | ≤ 30 (8 GiB) | memory ≈ n·χ²·32 B: 1M qubits at χ 4 = 0.5 GiB; 100k at χ 16 = 0.8 GiB; 50k at χ 32 = 1.6 GiB | wide: cost is the number of distinct sub-functions, `Θ(2^m)` after mixing `m` free bits |
+| Entanglement | any | bounded by χ (`max_bond`, default 64); exact while the circuit stays under it | unbounded, but structure-dependent |
+| Gate locality | irrelevant | **critical** — a 1-D chain, so distant gates are SWAP-routed | irrelevant: no adjacency requirement |
+| Arithmetic | f32 | f64, truncated at `cutoff` | **exact** (`Z[ζ₈][1/√2]`) |
+| Runs on | GPU (Vulkan / Metal) or CPU | CPU, all cores | CPU; node store spills to SSD |
+
+**When to use `vulcan-q`.** Wide *structured* circuits with long-range gates, where the MPS
+chain geometry is the bottleneck rather than the entanglement: reversible arithmetic,
+hash-function oracles, Clifford-heavy circuits, anything with a few free bits driving a
+large determined register. On the reversible double-SHA-256 Bitcoin header oracle (2,593
+qubits, 601,076 gates, mean operand span 941) the MPS engine paid a measured **184.6
+routing SWAPs per gate** — 109,780,879 in total, a **337× penalty**. A decision diagram
+pays none. See `crates/vulcan-q/README.md`.
+
+It is not a way around the exponential: simulating `2^m` superposed branches costs at least
+`2^m` work, which is the same statement as `χ ≤ 2^m` for an MPS.
 
 **When to use the MPS engine.** Use it for wide circuits with mostly nearest-neighbour
 gates, shallow depth or low entanglement: GHZ/cluster-state prep, Trotterized 1-D spin

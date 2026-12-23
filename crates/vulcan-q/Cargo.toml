@@ -1,0 +1,9 @@
+[package]
+name = "vulcan-q"
+version.workspace = true
+edition.workspace = true
+description = "Exact decision-diagram quantum simulation with SSD-backed node storage, for wide structured circuits."
+
+[dependencies]
+# Deliberately none: the engine is self-contained, so it cross-compiles cleanly and has
+# no numerical dependency that could change results between platforms.
