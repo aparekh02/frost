@@ -23,6 +23,9 @@ for q in 1153..1173 { s.h(q); }
 s.ccx(1153, 1154, 2560);
 ```
 
+For the exact qubit map of the SHA-256 oracle, where its constant zeros are, and how a
+leading-zero difficulty predicate maps onto qubits, see **[ORACLE-INTERFACE.md](ORACLE-INTERFACE.md)**.
+
 ## Which engine, and the measurement that decides it
 
 | | `fb_cuda::quantum` | `fb_cuda::mps` | `vulcan_q::dd` | `vulcan_q::perm` |
