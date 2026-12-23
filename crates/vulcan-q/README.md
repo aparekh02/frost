@@ -255,10 +255,32 @@ the entire difference is hashing cost.
 ### The one real limit of exactness
 
 A Grover diffusion divides by `N`, so exact amplitudes gain `log₂N` bits of denominator per
-iteration. On `N = 2ⁿ` the `i128` coefficients run out at roughly `t ≈ 127/n` iterations —
-about 12 for `n = 10`. Past that the checked operations fail loudly instead of wrapping.
-**Simulating a full-depth Grover run is not what this is for; verifying the oracle inside
-one is.**
+iteration and the `i128` coefficients run out. Measured with `examples/vq_grover.rs`, one
+process per `n` because the workspace builds release with `panic = "abort"` and the
+overflow therefore cannot be caught in-process:
+
+| `n` | `N` | `k* = 0.582781·√N` | iterations actually reachable | `t·n` | full run fits? |
+|---|---|---|---|---|---|
+| 4 | 16 | 2 | 62 | 248 | yes |
+| 6 | 64 | 5 | 31 | 186 | yes |
+| 7 | 128 | 7 | 24 | 168 | yes |
+| 8 | 256 | 9 | 20 | 160 | yes |
+| **9** | **512** | **13** | **17** | **153** | **yes — the last one** |
+| 10 | 1,024 | 19 | 15 | 150 | no |
+| 12 | 4,096 | 37 | 12 | 144 | no |
+| 14 | 16,384 | 75 | 10 | 140 | no |
+| 16 | 65,536 | 149 | 8 | 128 | no |
+| 18 | 262,144 | 298 | 7 | 126 | no |
+| 20 | 1,048,576 | 597 | 6 | 120 | no |
+
+`t·n` converges on ~126, confirming the `t ≈ 127/n` law, with some extra headroom at small
+`n`. The iteration budget *falls* as `n` grows while `k*` grows as `√N`, so the two cross
+once and never come back: **`n = 9` is the largest search space whose full Grover run this
+engine can simulate exactly.** Past it you can verify the oracle, and run a bounded prefix
+of the loop, but not the whole loop.
+
+(`k*` is the expected-cost optimum from `tan u = 2u`, not the textbook `π/4·√N`, which
+overshoots expected cost by 34.8%.)
 
 ## SSD backing
 
