@@ -122,6 +122,8 @@ cmd_apply() {
     ondemand=$(conf FROST_LLM_ONDEMAND_MODELS "")
     od_keep=$(conf FROST_LLM_ONDEMAND_KEEP_ALIVE 30m)
     kv=$(conf FROST_LLM_KV_CACHE q8_0)
+    swapmax=$(conf FROST_LLM_SWAP_MAX 0)
+    case "$swapmax" in 0 | infinity | *[0-9][GgMm] | *[0-9]) ;; *) die "FROST_LLM_SWAP_MAX must be 0, a size like 4G, or infinity" ;; esac
     case "$kv" in f16 | q8_0 | q4_0) ;; *) die "FROST_LLM_KV_CACHE must be f16, q8_0 or q4_0" ;; esac
     case "$od_keep" in *[!0-9smh]* | '') die "FROST_LLM_ONDEMAND_KEEP_ALIVE must look like 30m, 1h or 600s" ;; esac
     case "$cache_ram$ckpts" in *[!0-9]*) die "FROST_LLM_CACHE_RAM_MB and FROST_LLM_CTX_CHECKPOINTS must be numbers" ;; esac
@@ -158,7 +160,9 @@ EOF
         echo "[Service]"
         echo "MemoryMin=$mmin"
         echo "MemoryMax=$mmax"
-        echo "MemorySwapMax=0"
+        # 0: the model stays in real RAM. With frost-vram on, a size lets its context cache
+        # spill into zram / the SSD swap file instead of the model being OOM-killed.
+        echo "MemorySwapMax=$swapmax"
         echo "CPUWeight=500"
         [ -n "$cpus" ] && echo "AllowedCPUs=$(echo "$cpus" | tr ',' ' ')"
         echo "Environment=OLLAMA_CONTEXT_LENGTH=$ctx"
@@ -215,6 +219,8 @@ EOF
         die "frost-llm.service failed to start (details above)"
     fi
     [ -e "$PAUSED" ] && echo "note: the model is paused (frost-mode quantum); these settings apply on frost-mode ai"
+    [ "$swapmax" != 0 ] && ! awk 'NR>1{f=1} END{exit !f}' /proc/swaps &&
+        echo "note: FROST_LLM_SWAP_MAX=$swapmax but no swap is active; turn on virtual RAM: sudo frost-vram on" >&2
     echo "applied: resident $models${ondemand:+, on demand $ondemand (unload after $od_keep idle)}, kv $kv, memory reserved $mmin / max $mmax, ctx $ctx, cores ${cpus:-any} (threads ${threads:-auto}), $gpu"
 }
 
@@ -259,8 +265,18 @@ EOF
     systemctl daemon-reload
     systemctl restart frost-llm.service
     wait_api
-    echo "downloading $model (network open for this download only)..."
-    OLLAMA_HOST=127.0.0.1:11434 HOME=/root "$OLLAMA" pull "$model"
+    # FROST_LLM_MODEL_FROM: the main model is published under another name (e.g. a
+    # community build); pull that and keep it under FROST_LLM_MODEL's name. The copy shares
+    # the same blobs, so it costs no disk.
+    from=""
+    [ "$model" = "$(conf FROST_LLM_MODEL)" ] && from=$(conf FROST_LLM_MODEL_FROM "")
+    echo "downloading ${from:-$model} (network open for this download only)..."
+    OLLAMA_HOST=127.0.0.1:11434 HOME=/root "$OLLAMA" pull "${from:-$model}"
+    if [ -n "$from" ] && [ "$from" != "$model" ]; then
+        OLLAMA_HOST=127.0.0.1:11434 HOME=/root "$OLLAMA" cp "$from" "$model"
+        OLLAMA_HOST=127.0.0.1:11434 HOME=/root "$OLLAMA" rm "$from" >/dev/null
+        echo "stored $from as $model"
+    fi
     rm -f "$drop/50-pull.conf"
     trap - EXIT
     systemctl daemon-reload

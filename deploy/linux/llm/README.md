@@ -584,3 +584,47 @@ The 4G/6G sizes come from the published model size (3.1 GB). Adjust them to what
 
 Edit the `.md` sources in `man/`, not the generated pages. The scripts are POSIX `sh`: check
 them with `sh -n`.
+
+## Virtual RAM (`frost-vram`)
+
+Compressed RAM first, then a swap file on the SSD, so a model whose working set is a little
+bigger than physical memory runs (slower) instead of being OOM-killed, and the rest of the
+system keeps room while the model holds its reservation. `root.sh` turns it on.
+
+```bash
+frost-vram status               # tiers, sizes, use, boot setting
+sudo frost-vram on | off        # enable now and at boot (frost-vram.service) / disable
+sudo frost-vram resize 16G      # SSD swap-file size (written to frost-llm.conf)
+sudo frost-vram purge           # disable and delete the swap file
+```
+
+| Setting (frost-llm.conf) | Default | Meaning |
+|---|---|---|
+| `FROST_VRAM_ZRAM` | `50%` | zram size (share of RAM or a size), priority 100: used first |
+| `FROST_VRAM_SWAP` | `8G` | swap file `/var/lib/frost-vram/swapfile`, priority 10: used after zram |
+| `FROST_VRAM_SWAPPINESS` | `100` | `vm.swappiness` (high suits zram) |
+| `FROST_LLM_SWAP_MAX` | `0` | swap the model itself may use; `0` keeps it in real RAM |
+
+Model weights are memory-mapped, so they page from disk without swap either way. Swap holds
+the context cache and other programs. In a VM the swap file sits on the VM's disk image, so
+it's RAM backed by the host's SSD.
+
+## Ubuntu (e.g. an Ubuntu VM)
+
+`root.sh` also runs on Ubuntu/Debian: it installs its few packages with `apt`, creates the
+polkit/desktop directories a server image lacks, and loads the `zram` module (installing
+`linux-modules-extra` if needed). For Frost's capsules, `deploy/linux/install.sh` adds an
+AppArmor profile that allows `frostd` (only) to create the unprivileged user namespaces Ubuntu
+23.10+ restricts. Unattended presets come from the environment:
+
+```bash
+sudo env FROST_LLM_MODEL=qwen2.5-coder-14b-abliterated \
+         FROST_LLM_MODEL_FROM=huihui_ai/qwen2.5-coder-abliterate:14b \
+         FROST_LLM_MEM_MIN=8G FROST_LLM_MEM_MAX=10G FROST_LLM_CTX=8192 FROST_LLM_SWAP_MAX=4G \
+         FROST_VRAM_ZRAM=25% FROST_VRAM_SWAP=6G \
+         sh deploy/linux/llm/root.sh "$USER"
+```
+
+`FROST_LLM_MODEL_FROM` downloads a model published under another name and keeps it under
+`FROST_LLM_MODEL`'s name (same blobs, no extra disk). Without Tailscale, the gateway stays on
+loopback; reach it from the host through SSH (`ssh -L 11436:127.0.0.1:11435 <vm>`).

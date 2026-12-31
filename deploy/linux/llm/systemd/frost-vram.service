@@ -1,0 +1,18 @@
+# Virtual RAM for the local LLM: zram, then a swap file on the SSD (frost-vram(1)).
+# Runs before the model starts, so its reservation is made with the extra room in place.
+[Unit]
+Description=Frost virtual RAM (zram + SSD swap file)
+Documentation=man:frost-llm.conf(5)
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=frost-llm.service swap.target
+ConditionPathExists=/etc/frost-llm/frost-llm.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/frost-llm/frost-vram start
+ExecStop=/opt/frost-llm/frost-vram off-now
+
+[Install]
+WantedBy=multi-user.target
