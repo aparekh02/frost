@@ -27,8 +27,16 @@ esac
 
 install_ollama() {
 echo "== packages"
-command -v zstd >/dev/null && command -v curl >/dev/null && command -v python3 >/dev/null ||
-    dnf install -y zstd curl python3
+if ! command -v zstd >/dev/null || ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then
+    if command -v dnf >/dev/null; then
+        dnf install -y zstd curl python3
+    elif command -v apt-get >/dev/null; then # Ubuntu / Debian (e.g. an Ubuntu VM)
+        DEBIAN_FRONTEND=noninteractive apt-get install -y zstd curl python3
+    else
+        echo "install zstd, curl and python3, then run this again" >&2
+        exit 1
+    fi
+fi
 
 echo "== Ollama"
 ver="${FROST_LLM_OLLAMA_VERSION:-}"
@@ -83,7 +91,8 @@ echo "== services"
 install -m 755 "$here/gateway.py" "$OPT/gateway.py"
 install -m 755 "$here/frost-llm" "$OPT/frost-llm"
 install -m 755 "$here/frost-mode" "$OPT/frost-mode"
-for c in frost-llm frost-mode; do
+install -m 755 "$here/frost-vram" "$OPT/frost-vram"
+for c in frost-llm frost-mode frost-vram; do
     ln -sf "$OPT/$c" "/usr/local/bin/$c"
     # sudo's secure_path may not include /usr/local/bin; make `sudo frost-llm` work either way.
     if ! grep -rhs '^[^#]*secure_path' /etc/sudoers /etc/sudoers.d | grep -q /usr/local/bin; then
@@ -91,7 +100,7 @@ for c in frost-llm frost-mode; do
     fi
 done
 for u in frostllm.slice frost-llm.service frost-llm-gateway.service frost-llm-warm.service \
-    frost-mode-quantum.service frost-mode-ai.service; do
+    frost-mode-quantum.service frost-mode-ai.service frost-vram.service; do
     install -m 644 "$here/systemd/$u" "$UNITS/$u"
 done
 install -d -m 755 "$ETC"
@@ -100,6 +109,8 @@ echo "== frost-mode (switch memory between the model and quantum runs)"
 install -d -m 755 /var/lib/frost-mode
 [ -f /var/lib/frost-mode/history ] || install -m 644 /dev/null /var/lib/frost-mode/history
 # Password-free switching for $user only: polkit allows starting the two switch units.
+# (a server image such as an Ubuntu cloud VM may have no polkit/desktop dirs yet)
+install -d -m 755 /etc/polkit-1/rules.d /usr/share/applications
 sed "s/@USER@/$user/" "$here/desktop/50-frost-mode.rules.in" >/etc/polkit-1/rules.d/50-frost-mode.rules
 chmod 644 /etc/polkit-1/rules.d/50-frost-mode.rules
 echo "$user" >"$ETC/mode-users"
@@ -117,8 +128,26 @@ install -d -m 755 /usr/share/bash-completion/completions
 install -m 644 "$here/desktop/frost-mode.bash" /usr/share/bash-completion/completions/frost-mode
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
 [ -f "$ETC/frost-llm.conf" ] || install -m 644 "$here/systemd/frost-llm.conf" "$ETC/frost-llm.conf"
+# Settings added since an older install: append them with their defaults.
+for kv in FROST_LLM_MODEL_FROM='""' FROST_LLM_SWAP_MAX=0 FROST_VRAM_ZRAM=50% FROST_VRAM_ZRAM_ALGO=zstd \
+    FROST_VRAM_SWAP=8G FROST_VRAM_SWAPPINESS=100; do
+    grep -q "^${kv%%=*}=" "$ETC/frost-llm.conf" || echo "$kv" >>"$ETC/frost-llm.conf"
+done
+# Model and memory presets from the environment (used by unattended installs, e.g. a VM).
+for k in FROST_LLM_MODEL FROST_LLM_MODEL_FROM FROST_LLM_MEM_MIN FROST_LLM_MEM_MAX FROST_LLM_CTX \
+    FROST_LLM_SWAP_MAX FROST_VRAM_ZRAM FROST_VRAM_SWAP FROST_VRAM_SWAPPINESS; do
+    eval "v=\${$k:-}"
+    [ -n "$v" ] && sed -i "s|^$k=.*|$k=$v|" "$ETC/frost-llm.conf"
+done
 [ -f "$ETC/api-keys" ] || install -m 600 /dev/null "$ETC/api-keys"
 chmod 600 "$ETC/api-keys"
+# Virtual RAM first (zram + SSD swap file), so the model's reservation is made with it in place.
+if [ "$(sed -n 's/^FROST_VRAM_SWAP=//p;s/^FROST_VRAM_ZRAM=//p' "$ETC/frost-llm.conf" | tr -d '"%0\n')" != "" ]; then
+    if ! modprobe zram 2>/dev/null && command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-modules-extra-$(uname -r)" || true
+    fi
+    sh "$OPT/frost-vram" on || echo "warning: virtual RAM not enabled (see above); the model still runs" >&2
+fi
 sh "$OPT/frost-llm" apply
 if [ -n "$tools_only" ]; then
     echo "tools updated (model, keys and pause state kept): frost-mode, frost-llm, menu entries"

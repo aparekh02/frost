@@ -1,0 +1,187 @@
+#!/bin/sh
+# frost-vram: virtual RAM for the local LLM: compressed RAM (zram) first, then a swap
+# file on the SSD. Lets a model whose working set is a bit bigger than physical memory
+# run (slower) instead of being OOM-killed, and gives the rest of the system room while
+# the model holds its reservation.
+#
+#   frost-vram status              what is configured and in use
+#   sudo frost-vram on             create/enable both tiers from /etc/frost-llm/frost-llm.conf
+#   sudo frost-vram off            disable both tiers (the swap file is kept; `purge` deletes it)
+#   sudo frost-vram purge          disable and delete the swap file
+#   sudo frost-vram resize SIZE    new swap-file size (e.g. 16G), written to the config, re-enabled
+#
+# Settings (frost-llm.conf, see man frost-llm.conf):
+#   FROST_VRAM_SWAP=8G        SSD swap file size; 0 = none
+#   FROST_VRAM_ZRAM=50%       zram size as a share of RAM (or 4G); 0 = none
+#   FROST_VRAM_ZRAM_ALGO=zstd compression (zstd, lz4, lzo-rle)
+#   FROST_VRAM_SWAPPINESS=100 vm.swappiness (high is right for zram; the SSD tier has the
+#                             lower priority, so it is only used once zram is full)
+#   FROST_LLM_SWAP_MAX=0      how much of it the model itself may use (frost-llm apply);
+#                             0 keeps the model in real RAM, others page out around it
+#
+# In a VM, the swap file lives on the VM's disk image, i.e. on the host's SSD: "virtual
+# RAM" backed by the host's storage. Model weights are memory-mapped by llama.cpp, so they
+# page from disk on demand and do not need swap at all; swap holds the anonymous memory
+# (context cache, other programs) that would otherwise get the model OOM-killed.
+#
+# `frost-vram.service` runs `frost-vram start` at boot (before frost-llm.service).
+set -eu
+CONF=/etc/frost-llm/frost-llm.conf
+DIR=/var/lib/frost-vram
+SWAPFILE=$DIR/swapfile
+SYSCTL=/etc/sysctl.d/60-frost-vram.conf
+
+die() { echo "frost-vram: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run with sudo: sudo frost-vram $*"; }
+conf() { v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n1 | tr -d '"'); echo "${v:-$2}"; }
+set_conf() {
+    if grep -q "^$1=" "$CONF"; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >>"$CONF"; fi
+}
+to_bytes() { # 8G / 512M / 4096 -> bytes
+    case "$1" in
+    *[Gg]) echo $((${1%[Gg]} * 1073741824)) ;;
+    *[Mm]) echo $((${1%[Mm]} * 1048576)) ;;
+    *[!0-9]* | '') die "bad size: $1 (use 8G, 512M or bytes)" ;;
+    *) echo "$1" ;;
+    esac
+}
+human() { awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}'; }
+mem_total() { awk '/^MemTotal:/{print $2*1024}' /proc/meminfo; }
+
+zram_bytes() {
+    z=$(conf FROST_VRAM_ZRAM 50%)
+    case "$z" in
+    0 | 0%) echo 0 ;;
+    *%) echo $(($(mem_total) / 100 * ${z%\%})) ;;
+    *) to_bytes "$z" ;;
+    esac
+}
+
+zram_dev() { # the zram device we set up (labelled by its swap signature), if any
+    awk '$1 ~ /zram/ {print $1}' /proc/swaps | head -n1
+}
+
+start_zram() {
+    bytes=$(zram_bytes)
+    [ "$bytes" -gt 0 ] || { echo "zram: off (FROST_VRAM_ZRAM=0)"; return 0; }
+    [ -n "$(zram_dev)" ] && { echo "zram: already on ($(zram_dev))"; return 0; }
+    # Another zram setup (zram-generator, zram-tools) owns zram0: leave it alone.
+    if [ -e /sys/block/zram0 ] && [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" != 0 ]; then
+        echo "zram: /dev/zram0 is managed by something else; leaving it"
+        return 0
+    fi
+    modprobe zram 2>/dev/null || die "the kernel has no zram module (try: apt install linux-modules-extra-\$(uname -r))"
+    algo=$(conf FROST_VRAM_ZRAM_ALGO zstd)
+    dev=$(zramctl --find --size "$bytes" --algorithm "$algo" 2>/dev/null) ||
+        dev=$(zramctl --find --size "$bytes") || die "could not create a zram device"
+    mkswap -L frost-vram-zram "$dev" >/dev/null
+    swapon -p 100 "$dev"
+    echo "zram: $dev, $(human "$bytes") ($algo), priority 100"
+}
+
+start_swapfile() {
+    size=$(conf FROST_VRAM_SWAP 8G)
+    bytes=$(to_bytes "$size")
+    [ "$bytes" -gt 0 ] || { echo "swap file: off (FROST_VRAM_SWAP=0)"; return 0; }
+    if grep -q "^$SWAPFILE " /proc/swaps; then echo "swap file: already on"; return 0; fi
+    install -d -m 700 "$DIR"
+    have=$(stat -c %s "$SWAPFILE" 2>/dev/null || echo 0)
+    if [ "$have" != "$bytes" ]; then
+        free=$(df -B1 --output=avail "$DIR" | tail -n1)
+        need=$((bytes - have))
+        [ "$free" -gt $((need + 2147483648)) ] ||
+            die "not enough disk for a $(human "$bytes") swap file ($(human "$free") free, keeping 2 GiB spare)"
+        rm -f "$SWAPFILE"
+        # fallocate is instant; filesystems that can't swap on preallocated extents need dd.
+        if ! fallocate -l "$bytes" "$SWAPFILE" 2>/dev/null; then
+            dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((bytes / 1048576)) status=none
+        fi
+        chmod 600 "$SWAPFILE"
+        mkswap -L frost-vram-ssd "$SWAPFILE" >/dev/null
+    fi
+    chmod 600 "$SWAPFILE"
+    swapon -p 10 "$SWAPFILE" || {
+        # btrfs needs NOCOW files; recreate that way once.
+        rm -f "$SWAPFILE"
+        touch "$SWAPFILE" && chattr +C "$SWAPFILE" 2>/dev/null || true
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((bytes / 1048576)) status=none
+        chmod 600 "$SWAPFILE"
+        mkswap -L frost-vram-ssd "$SWAPFILE" >/dev/null
+        swapon -p 10 "$SWAPFILE"
+    }
+    echo "swap file: $SWAPFILE, $(human "$bytes"), priority 10 (used after zram)"
+}
+
+apply_sysctl() {
+    sw=$(conf FROST_VRAM_SWAPPINESS 100)
+    case "$sw" in '' | *[!0-9]*) die "FROST_VRAM_SWAPPINESS must be a number (0-200)" ;; esac
+    cat >"$SYSCTL" <<EOF
+# generated by frost-vram from $CONF
+vm.swappiness = $sw
+# zram swaps a page at a time; readahead of 8 pages only wastes work
+vm.page-cluster = 0
+EOF
+    sysctl -q -p "$SYSCTL"
+}
+
+cmd_start() {
+    need_root start
+    [ -f "$CONF" ] || die "missing $CONF (run deploy/linux/llm/setup.sh)"
+    start_zram
+    start_swapfile
+    apply_sysctl
+}
+
+cmd_stop() {
+    need_root off
+    grep -q "^$SWAPFILE " /proc/swaps && swapoff "$SWAPFILE" && echo "swap file: off"
+    d=$(zram_dev)
+    if [ -n "$d" ] && [ "$(blkid -s LABEL -o value "$d" 2>/dev/null)" = frost-vram-zram ]; then
+        swapoff "$d"
+        zramctl --reset "$d"
+        echo "zram: off"
+    fi
+}
+
+cmd_status() {
+    echo "configured: zram $(conf FROST_VRAM_ZRAM 50%) ($(conf FROST_VRAM_ZRAM_ALGO zstd)), swap file $(conf FROST_VRAM_SWAP 8G), swappiness $(conf FROST_VRAM_SWAPPINESS 100), model may swap $(conf FROST_LLM_SWAP_MAX 0)"
+    echo "RAM: $(human "$(mem_total)") total, $(awk '/^MemAvailable:/{printf "%.1f GiB", $2/1048576}' /proc/meminfo) available"
+    if [ "$(wc -l </proc/swaps)" -gt 1 ]; then
+        echo "swap in use:"
+        awk 'NR>1 {printf "  %-28s %-9s size %6.1f GiB  used %6.1f GiB  priority %s\n", $1, $2, $3/1048576, $4/1048576, $5}' /proc/swaps
+    else
+        echo "swap: none active"
+    fi
+    d=$(zram_dev)
+    [ -n "$d" ] && command -v zramctl >/dev/null && zramctl "$d" --output NAME,ALGORITHM,DISKSIZE,DATA,COMPR,TOTAL | sed 's/^/  /'
+    systemctl is-enabled frost-vram.service >/dev/null 2>&1 && echo "at boot: on (frost-vram.service)" || echo "at boot: off"
+}
+
+case "${1:-status}" in
+status) cmd_status ;;
+start) cmd_start ;;
+off-now) cmd_stop ;; # the unit's ExecStop: disable now, keep the boot setting
+on)
+    cmd_start
+    systemctl enable frost-vram.service >/dev/null 2>&1 || true
+    ;;
+off)
+    cmd_stop
+    systemctl disable frost-vram.service >/dev/null 2>&1 || true
+    ;;
+purge)
+    cmd_stop
+    systemctl disable frost-vram.service >/dev/null 2>&1 || true
+    rm -f "$SWAPFILE" "$SYSCTL"
+    echo "swap file deleted"
+    ;;
+resize)
+    need_root resize
+    [ -n "${2:-}" ] || die "usage: sudo frost-vram resize SIZE (e.g. 16G, or 0 for none)"
+    to_bytes "$2" >/dev/null
+    grep -q "^$SWAPFILE " /proc/swaps && swapoff "$SWAPFILE"
+    set_conf FROST_VRAM_SWAP "$2"
+    start_swapfile
+    ;;
+*) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,13 @@
+# AppArmor profile for frostd on Ubuntu 23.10+ (kernel.apparmor_restrict_unprivileged_userns=1).
+# Ubuntu only lets programs with a profile that says `userns` create unprivileged user
+# namespaces; Frost's capsules are confined with exactly those (plus Landlock and seccomp).
+# Unconfined otherwise, like the profiles Ubuntu ships for browsers: this grants the one
+# permission and keeps the system-wide restriction for every other program.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile frostd @FROSTD@ flags=(unconfined) {
+  userns,
+
+  include if exists <local/frostd>
+}
